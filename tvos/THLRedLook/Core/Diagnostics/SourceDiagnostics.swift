@@ -34,7 +34,11 @@ public final class SourceDiagnostics: ObservableObject {
     }
 
     public static var sourceRevision: String {
-        "应用提交 " + String((sourceManifest["appCommit"] ?? "未记录").prefix(7)) + " · JS " + String(sourceHash.prefix(12)) + " · 源提交 " + (sourceManifest["sourceCommit"] ?? "未记录")
+        let manifest = sourceManifest
+        let appCommit = (manifest["appCommit"] ?? "未记录").prefix(7)
+        let jsHash = sourceHash.prefix(12)
+        let sourceCommit = manifest["sourceCommit"] ?? "未记录"
+        return "应用提交 \(appCommit) · JS \(jsHash) · 源提交 \(sourceCommit)"
     }
 
     public static var sourceBundleStatus: String {
