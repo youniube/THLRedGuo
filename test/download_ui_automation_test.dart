@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:THLRedLook/core/bridge/core_bridge.dart';
+import 'package:THLRedLook/core/engine/dart_core_engine.dart';
 import 'package:THLRedLook/core/store/local_store.dart';
 import 'package:THLRedLook/models/catalog/models.dart';
 import 'package:THLRedLook/views/download/download_picker.dart';
@@ -16,6 +17,8 @@ class _MockDownloadRepository extends AppRepository {
   bool get supportsDownloads => true;
   @override
   Future<List<DownloadJob>> downloads() async => jobs;
+  @override
+  Future<String> cover(Drama drama, {bool force = false}) async => '';
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -40,6 +43,25 @@ void main() {
     store = LocalStore(prefs);
     repository = NativeRepository(background: true);
     repository.access = store;
+    final sandbox = await Directory.systemTemp.createTemp('THL-download-ui-');
+    addTearDown(() async {
+      for (var attempt = 0; await sandbox.exists(); attempt++) {
+        try {
+          await sandbox.delete(recursive: true);
+        } on PathAccessException catch (error) {
+          if (!Platform.isWindows ||
+              error.osError?.errorCode != 32 ||
+              attempt >= 4) {
+            rethrow;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+      }
+    });
+    await DartCoreEngine.instance.dispatch({
+      'action': 'initialize',
+      'directory': sandbox.path,
+    });
   });
 
   const testDrama = Drama(

@@ -64,6 +64,61 @@ class DartCoreEngine {
   final Map<String, Map<String, dynamic>> _catalogCache = {};
   int _accountRevision = -1;
 
+  void _clearCatalogCache([String? sourceId]) {
+    if (sourceId == null || sourceId.isEmpty) {
+      _catalogCache.clear();
+      return;
+    }
+    _catalogCache.removeWhere(
+      (key, _) => key == sourceId || key.startsWith('$sourceId:'),
+    );
+  }
+
+  File get _downloadDirectoryConfigFile =>
+      File(p.join(_baseDir, 'download_directory.txt'));
+
+  Future<String> _resolveDownloadsDirectory() async {
+    try {
+      final configFile = _downloadDirectoryConfigFile;
+      if (await configFile.exists()) {
+        final configured = (await configFile.readAsString()).trim();
+        if (configured.isNotEmpty) {
+          return configured;
+        }
+      }
+    } catch (_) {}
+    return p.join(_baseDir, 'downloads');
+  }
+
+  Future<String> _prepareMoveTargetDirectory(String requestedDir) async {
+    final trimmed = requestedDir.trim();
+    if (trimmed.isEmpty) {
+      throw const FormatException('目标下载目录不能为空');
+    }
+    final requested = Directory(p.normalize(trimmed));
+    final baseName = p.basename(requested.path);
+    if (baseName == 'downloads' || baseName == 'THLRedLookDownloads') {
+      return requested.path;
+    }
+    if (!await requested.exists()) {
+      return requested.path;
+    }
+    final hasJobsFile = await File(
+      p.join(requested.path, 'jobs.json'),
+    ).exists();
+    if (hasJobsFile) {
+      return requested.path;
+    }
+    final hasOtherEntries = await requested
+        .list(recursive: false, followLinks: false)
+        .isEmpty
+        .then((empty) => !empty);
+    if (hasOtherEntries) {
+      return p.join(requested.path, 'THLRedLookDownloads');
+    }
+    return requested.path;
+  }
+
   Future<void> _ensureDirectories() async {
     if (_baseDir.isEmpty) {
       try {
@@ -77,7 +132,7 @@ class DartCoreEngine {
     }
     _sourcesDir = p.join(_baseDir, 'sources');
     _coversDir = p.join(_baseDir, 'covers');
-    _downloadsDir = p.join(_baseDir, 'downloads');
+    _downloadsDir = await _resolveDownloadsDirectory();
     _storageDir = p.join(_baseDir, 'source_storage');
 
     await Directory(_sourcesDir).create(recursive: true);
@@ -224,6 +279,7 @@ class DartCoreEngine {
         if (meta != null) {
           _sourceHealth.remove(meta.id);
           _spiderPool.remove(meta.id);
+          _clearCatalogCache(meta.id);
           _installedSources[meta.id] = meta;
           _sourceScripts[meta.id] = script;
           if (_activeSourceId.isEmpty) _activeSourceId = meta.id;
@@ -250,6 +306,7 @@ class DartCoreEngine {
         }
         _sourceHealth.remove(source);
         _spiderPool.remove(source);
+        _clearCatalogCache(source);
         _installedSources.remove(source);
         _sourceScripts.remove(source);
         if (_activeSourceId == source) {
@@ -262,6 +319,7 @@ class DartCoreEngine {
         await _writeSourceUrls({});
         _sourceHealth.clear();
         _spiderPool.clear();
+        _clearCatalogCache();
         _installedSources.clear();
         _sourceScripts.clear();
         _activeSourceId = '';
@@ -426,7 +484,16 @@ class DartCoreEngine {
         await _ensureDirectories();
         return await _downloadManager.storage();
       case 'moveDownloads':
-        throw UnsupportedError('当前版本尚未实现下载目录迁移');
+        await _ensureDirectories();
+        final requested = input['directory'] as String? ?? '';
+        final resolvedTarget = await _prepareMoveTargetDirectory(requested);
+        final actualDir = await _downloadManager.moveDownloads(resolvedTarget);
+        _downloadsDir = actualDir;
+        await _downloadDirectoryConfigFile.writeAsString(
+          actualDir,
+          flush: true,
+        );
+        return {'directory': actualDir};
       case 'localPlayback':
         await _ensureDirectories();
         final drama = Map<String, dynamic>.from(input['drama'] as Map? ?? {});
@@ -703,6 +770,7 @@ class DartCoreEngine {
       if (changed) {
         _sourceHealth.remove(meta.id);
         _spiderPool.remove(meta.id);
+        _clearCatalogCache(meta.id);
       }
       _installedSources[meta.id] = meta;
       _sourceScripts[meta.id] = script;
@@ -885,9 +953,6 @@ class DartCoreEngine {
     final episodes = epMatch != null ? int.tryParse(epMatch.group(1)!) ?? 0 : 0;
 
     final tags = vodTags(vod);
-    if (tags.isEmpty) {
-      tags.addAll(['热播', '精选']);
-    }
 
     final rawTitle = (vod['vod_name']?.toString() ?? '').trim();
     final title = rawTitle.isNotEmpty ? rawTitle : '短剧';
@@ -917,10 +982,16 @@ class DartCoreEngine {
       'episodes': (vod['vod_episodes'] as num?)?.toInt() ?? episodes,
       'heat': vod['vod_heat']?.toString() ?? '',
       'views': vod['vod_views']?.toString() ?? '',
+      'onlineDate':
+          vod['vod_year']?.toString() ?? vod['onlineDate']?.toString() ?? '',
       'category': vodCategory(vod, fallback: category),
-      'tags': cleanTags.isEmpty ? ['热播', '精选'] : cleanTags,
+      'tags': cleanTags,
       'releaseStatus': vod['vod_release_status']?.toString() ?? '',
       'vip': isHongguo ? false : (vod['vip'] == true),
+      if ((intValue(vod['vod_content_type'] ?? vod['content_type'])) > 0)
+        'contentType': intValue(vod['vod_content_type'] ?? vod['content_type']),
+      if ((intValue(vod['vod_item_type'] ?? vod['item_type'])) > 0)
+        'itemType': intValue(vod['vod_item_type'] ?? vod['item_type']),
     };
   }
 
@@ -989,9 +1060,10 @@ class DartCoreEngine {
       'page': page,
       'hasMore': hasMore,
       'warning': '',
+      'fresh': true,
     };
     if (page == 1) {
-      _catalogCache[key] = result;
+      _catalogCache[key] = {...result, 'fresh': false};
     }
     return result;
   }
@@ -1149,6 +1221,16 @@ class DartCoreEngine {
       if ((spiderVod['vod_content']?.toString() ?? '').isNotEmpty) {
         fullDrama['description'] = spiderVod['vod_content'].toString();
       }
+      final vodStatus = spiderVod['vod_release_status']?.toString() ?? '';
+      if (vodStatus.isNotEmpty) fullDrama['releaseStatus'] = vodStatus;
+      final contentType = intValue(
+        spiderVod['vod_content_type'] ?? spiderVod['content_type'],
+      );
+      if (contentType > 0) fullDrama['contentType'] = contentType;
+      final itemType = intValue(
+        spiderVod['vod_item_type'] ?? spiderVod['item_type'],
+      );
+      if (itemType > 0) fullDrama['itemType'] = itemType;
       final category = vodCategory(spiderVod);
       if (category.isNotEmpty) {
         fullDrama['category'] = category;
@@ -1170,7 +1252,8 @@ class DartCoreEngine {
       );
     }
 
-    if (chapters.isEmpty) {
+    final isUpcoming = fullDrama['releaseStatus']?.toString() == 'upcoming';
+    if (chapters.isEmpty && !isUpcoming) {
       throw const CatPawSourceFailure(
         '站源未返回有效选集，请重试或检测站源',
         code: 'MISSING_EPISODE',

@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import 'package:THLRedLook/utils/theme/app_colors.dart';
+import 'package:THLRedLook/utils/emoji/emoji_helper.dart';
 import 'package:THLRedLook/core/danmaku/danmaku_controller.dart';
 import 'package:THLRedLook/models/danmaku/danmaku_models.dart';
 
@@ -28,6 +29,13 @@ int calculateDanmakuLifetimeMs(DanmakuItem item) {
   return (8000 + offset).clamp(6500, 9800);
 }
 
+String _formatDanmakuText(String raw) {
+  final emojified = EmojiHelper.emojify(raw);
+  final runes = emojified.runes;
+  return String.fromCharCodes(runes.take(100)) +
+      (runes.length > 100 ? '…' : '');
+}
+
 List<DanmakuFlight> planDanmaku(
   List<DanmakuItem> items, {
   required double width,
@@ -35,8 +43,10 @@ List<DanmakuFlight> planDanmaku(
   required double Function(String) measure,
   int? totalRows,
   DanmakuStyle style = const DanmakuStyle(),
+  double speed = 1.0,
 }) {
   if (!width.isFinite || width <= 0 || (totalRows ?? rows) < 1) return const [];
+  final effectiveSpeed = speed.isFinite && speed > 0 ? speed : 1.0;
   final laneCount = (totalRows ?? rows).clamp(1, 16);
   final bottomRows =
       style.bottom &&
@@ -51,16 +61,7 @@ List<DanmakuFlight> planDanmaku(
     rows.clamp(0, laneCount),
     laneCount - bottomRows,
   );
-  final gapSize = switch (style.density) {
-    DanmakuDensity.low => 64.0,
-    DanmakuDensity.medium => 28.0,
-    DanmakuDensity.high => 16.0,
-  };
-  final capacity = switch (style.density) {
-    DanmakuDensity.low => 12,
-    DanmakuDensity.medium => 40,
-    DanmakuDensity.high => 60,
-  };
+  final (gapSize, capacity) = _densityLimits(style.density);
   final lanes = List<DanmakuFlight?>.filled(laneCount, null);
   final sorted = items.toList()..sort((a, b) => a.timeMs.compareTo(b.timeMs));
   final seen = <String>{};
@@ -76,21 +77,19 @@ List<DanmakuFlight> planDanmaku(
     }
     if (flights
             .where(
-              (flight) => item.timeMs < flight.item.timeMs + flight.durationMs,
+              (flight) =>
+                  (item.timeMs - flight.item.timeMs) / effectiveSpeed <
+                  flight.durationMs,
             )
             .length >=
         capacity) {
       continue;
     }
-    final runes = item.text.runes;
-    final text =
-        String.fromCharCodes(runes.take(100)) + (runes.length > 100 ? '…' : '');
+    final text = _formatDanmakuText(item.text);
     final measured = measure(text);
     if (!measured.isFinite || measured <= 0) continue;
     final size = measured.ceilToDouble() + 8;
-    final durationMs = item.mode == DanmakuMode.scroll
-        ? (calculateDanmakuLifetimeMs(item) / style.speed.clamp(.5, 2)).round()
-        : 4000;
+    final durationMs = _flightDuration(item, style);
 
     int bestLane = -1;
     double maxSafetyMargin = -1;
@@ -104,7 +103,7 @@ List<DanmakuFlight> planDanmaku(
         bestLane = l;
         break;
       }
-      final gap = item.timeMs - prev.item.timeMs;
+      final gap = ((item.timeMs - prev.item.timeMs) / effectiveSpeed).round();
       if (gap >= prev.durationMs) {
         bestLane = l;
         break;
@@ -113,24 +112,17 @@ List<DanmakuFlight> planDanmaku(
           prev.item.mode != DanmakuMode.scroll) {
         continue;
       }
-      final prevSpeed = (width + prev.width) / prev.durationMs;
-      final prevMovedAtEntry = prevSpeed * gap;
-      final entryClearance = prevMovedAtEntry - prev.width;
-      if (entryClearance < gapSize) {
-        continue;
-      }
-
-      final currSpeed = (width + size) / durationMs;
-      final remainingTime = prev.durationMs - gap;
-      final currMovedAtPrevExit = currSpeed * remainingTime;
-      final exitClearance = width - currMovedAtPrevExit;
-      if (exitClearance < gapSize) {
-        continue;
-      }
-
-      final safetyMargin = math.min(entryClearance, exitClearance);
-      if (safetyMargin > maxSafetyMargin) {
-        maxSafetyMargin = safetyMargin;
+      final margin = _laneSafetyMargin(
+        width: width,
+        prevWidth: prev.width,
+        prevDurationMs: prev.durationMs,
+        currWidth: size,
+        currDurationMs: durationMs,
+        gapMs: gap,
+        minimumGap: gapSize,
+      );
+      if (margin != null && margin > maxSafetyMargin) {
+        maxSafetyMargin = margin;
         bestLane = l;
       }
     }
@@ -144,38 +136,69 @@ List<DanmakuFlight> planDanmaku(
   return flights;
 }
 
+(double, int) _densityLimits(DanmakuDensity density) => switch (density) {
+  DanmakuDensity.low => (64.0, 12),
+  DanmakuDensity.medium => (28.0, 40),
+  DanmakuDensity.high => (16.0, 60),
+};
+
+int _flightDuration(DanmakuItem item, DanmakuStyle style) =>
+    item.mode == DanmakuMode.scroll
+    ? (calculateDanmakuLifetimeMs(item) / style.speed.clamp(.5, 2)).round()
+    : 4000;
+
+double? _laneSafetyMargin({
+  required double width,
+  required double prevWidth,
+  required int prevDurationMs,
+  required double currWidth,
+  required int currDurationMs,
+  required int gapMs,
+  required double minimumGap,
+}) {
+  if (gapMs <= 0) return null;
+  final entryClearance =
+      (width + prevWidth) / prevDurationMs * gapMs - prevWidth;
+  final exitClearance =
+      width - (width + currWidth) / currDurationMs * (prevDurationMs - gapMs);
+  final margin = math.min(entryClearance, exitClearance);
+  return margin >= minimumGap ? margin : null;
+}
+
 TextStyle danmakuTextStyle(
   DanmakuStyle settings,
   double fontSize, {
   int itemColor = 0xffffff,
 }) {
   final opacity = settings.opacity.clamp(.1, 1.0);
-  return TextStyle(
-    fontSize: fontSize,
-    fontWeight: FontWeight.w600,
-    height: 1.2,
-    color: Color(
-      0xff000000 | (settings.useOriginalColor ? itemColor : settings.color),
-    ).withValues(alpha: opacity),
-    shadows: [
-      if (settings.outline)
-        for (final offset in const [
-          Offset(1, 0),
-          Offset(-1, 0),
-          Offset(0, 1),
-          Offset(0, -1),
-        ])
+  return EmojiHelper.withEmojiFont(
+    TextStyle(
+      fontSize: fontSize,
+      fontWeight: FontWeight.w600,
+      height: 1.2,
+      color: Color(
+        0xff000000 | (settings.useOriginalColor ? itemColor : settings.color),
+      ).withValues(alpha: opacity),
+      shadows: [
+        if (settings.outline)
+          for (final offset in const [
+            Offset(1, 0),
+            Offset(-1, 0),
+            Offset(0, 1),
+            Offset(0, -1),
+          ])
+            Shadow(
+              color: AppColors.black.withValues(alpha: opacity),
+              offset: offset,
+            ),
+        if (settings.shadow)
           Shadow(
-            color: AppColors.black.withValues(alpha: opacity),
-            offset: offset,
+            color: AppColors.black.withValues(alpha: opacity * .85),
+            blurRadius: 3,
+            offset: const Offset(1, 1),
           ),
-      if (settings.shadow)
-        Shadow(
-          color: AppColors.black.withValues(alpha: opacity * .85),
-          blurRadius: 3,
-          offset: const Offset(1, 1),
-        ),
-    ],
+      ],
+    ),
   );
 }
 
@@ -194,9 +217,171 @@ class DanmakuOverlay extends StatefulWidget {
   State<DanmakuOverlay> createState() => _DanmakuOverlayState();
 }
 
+class _ActiveFlight {
+  const _ActiveFlight({required this.flight, required this.spawnScreenMs});
+
+  final DanmakuFlight flight;
+  final int spawnScreenMs;
+}
+
 class _DanmakuOverlayState extends State<DanmakuOverlay> {
-  Object? _layout;
-  List<DanmakuFlight> _schedule = const [];
+  DanmakuController? _controller;
+  int _timelineRevision = -1;
+  int _lastPositionMs = -1;
+  double _lastWidth = -1;
+  int _lastRows = -1;
+  int _lastTotalRows = -1;
+  double _lastFontSize = -1;
+  DanmakuStyle? _lastStyle;
+  TextScaler? _lastScaler;
+  final Map<String, _ActiveFlight> _active = {};
+  final Set<String> _retiredIds = {};
+
+  void _resetSchedule() {
+    _active.clear();
+    _retiredIds.clear();
+  }
+
+  double _measureText(String text, TextStyle style, TextScaler scaler) {
+    final painter = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: TextDirection.ltr,
+      textScaler: scaler,
+      maxLines: 1,
+    )..layout();
+    final measured = painter.width;
+    painter.dispose();
+    return measured;
+  }
+
+  void _syncActiveFlights({
+    required DanmakuController controller,
+    required double width,
+    required int rows,
+    required int totalRows,
+    required double fontSize,
+    required TextStyle style,
+    required TextScaler scaler,
+  }) {
+    if (!identical(_controller, controller) ||
+        _timelineRevision != controller.timelineRevision ||
+        controller.positionMs < _lastPositionMs ||
+        _lastWidth != width ||
+        _lastRows != rows ||
+        _lastTotalRows != totalRows ||
+        _lastFontSize != fontSize ||
+        _lastStyle != widget.style ||
+        _lastScaler != scaler) {
+      _controller = controller;
+      _timelineRevision = controller.timelineRevision;
+      _lastWidth = width;
+      _lastRows = rows;
+      _lastTotalRows = totalRows;
+      _lastFontSize = fontSize;
+      _lastStyle = widget.style;
+      _lastScaler = scaler;
+      _resetSchedule();
+    }
+    _lastPositionMs = controller.positionMs;
+
+    final screenMs = controller.effectiveScreenMs;
+    _active.removeWhere((id, entry) {
+      if (screenMs >= entry.spawnScreenMs + entry.flight.durationMs) {
+        _retiredIds.add(id);
+        return true;
+      }
+      return false;
+    });
+
+    final validIds = controller.items.map((item) => item.id).toSet();
+    _retiredIds.removeWhere((id) => !validIds.contains(id));
+
+    final speed = controller.rate.isFinite && controller.rate > 0
+        ? controller.rate
+        : 1.0;
+    final bottomRows = widget.style.bottom ? math.min(2, totalRows) : 0;
+    final regularRows = math.min(rows, totalRows - bottomRows);
+    final (gapSize, capacity) = _densityLimits(widget.style.density);
+    final maxConcurrent = math.min(capacity, width > 800 ? 18 : 30);
+
+    for (final item in controller.items) {
+      if (item.id.isEmpty ||
+          item.text.trim().isEmpty ||
+          item.timeMs < 0 ||
+          item.timeMs > controller.positionMs ||
+          !widget.style.accepts(item) ||
+          _active.containsKey(item.id) ||
+          _retiredIds.contains(item.id)) {
+        continue;
+      }
+
+      final elapsedOffsetMs = ((controller.positionMs - item.timeMs) / speed)
+          .round();
+      final durationMs = _flightDuration(item, widget.style);
+      if (elapsedOffsetMs >= durationMs || _active.length >= maxConcurrent) {
+        _retiredIds.add(item.id);
+        continue;
+      }
+
+      final text = _formatDanmakuText(item.text);
+      final size = _measureText(text, style, scaler).ceilToDouble() + 8;
+      final spawnScreenMs = screenMs - elapsedOffsetMs;
+
+      final laneLatest = List<_ActiveFlight?>.filled(totalRows, null);
+      for (final active in _active.values) {
+        final lane = active.flight.lane;
+        final current = laneLatest[lane];
+        if (current == null || active.spawnScreenMs > current.spawnScreenMs) {
+          laneLatest[lane] = active;
+        }
+      }
+
+      int bestLane = -1;
+      double maxSafetyMargin = -1;
+      final candidates = item.mode == DanmakuMode.bottom
+          ? List.generate(bottomRows, (index) => totalRows - index - 1)
+          : List.generate(regularRows, (index) => index);
+      for (final l in candidates) {
+        final prev = laneLatest[l];
+        if (prev == null) {
+          bestLane = l;
+          break;
+        }
+        final gapMs = spawnScreenMs - prev.spawnScreenMs;
+        if (gapMs >= prev.flight.durationMs) {
+          bestLane = l;
+          break;
+        }
+        if (item.mode != DanmakuMode.scroll ||
+            prev.flight.item.mode != DanmakuMode.scroll) {
+          continue;
+        }
+        final margin = _laneSafetyMargin(
+          width: width,
+          prevWidth: prev.flight.width,
+          prevDurationMs: prev.flight.durationMs,
+          currWidth: size,
+          currDurationMs: durationMs,
+          gapMs: gapMs,
+          minimumGap: gapSize,
+        );
+        if (margin != null && margin > maxSafetyMargin) {
+          maxSafetyMargin = margin;
+          bestLane = l;
+        }
+      }
+
+      if (bestLane < 0) {
+        _retiredIds.add(item.id);
+        continue;
+      }
+
+      _active[item.id] = _ActiveFlight(
+        flight: DanmakuFlight(item, text, bestLane, size, durationMs),
+        spawnScreenMs: spawnScreenMs,
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) => IgnorePointer(
@@ -207,6 +392,7 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> {
               !constraints.hasBoundedHeight ||
               constraints.maxWidth <= 0 ||
               constraints.maxHeight <= 0) {
+            _resetSchedule();
             return const SizedBox.shrink();
           }
           final aspect = widget.aspectRatio.isFinite && widget.aspectRatio > 0
@@ -246,67 +432,46 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> {
                   builder: (context, _) {
                     final controller = widget.controller;
                     if (!controller.visible || totalRows == 0) {
+                      _resetSchedule();
                       return const SizedBox.shrink();
                     }
-                    final layout = (
-                      controller,
-                      controller.dataRevision,
-                      width,
-                      rows,
-                      totalRows,
-                      fontSize,
-                      scaler,
-                      widget.style,
+                    _syncActiveFlights(
+                      controller: controller,
+                      width: width,
+                      rows: rows,
+                      totalRows: totalRows,
+                      fontSize: fontSize,
+                      style: style,
+                      scaler: scaler,
                     );
-                    if (_layout != layout) {
-                      _layout = layout;
-                      _schedule = planDanmaku(
-                        controller.items,
-                        width: width,
-                        rows: rows,
-                        totalRows: totalRows,
-                        style: widget.style,
-                        measure: (text) {
-                          final painter = TextPainter(
-                            text: TextSpan(text: text, style: style),
-                            textDirection: TextDirection.ltr,
-                            textScaler: scaler,
-                            maxLines: 1,
-                          )..layout();
-                          final measured = painter.width;
-                          painter.dispose();
-                          return measured;
-                        },
-                      );
-                    }
+                    final screenMs = controller.effectiveScreenMs;
                     return Stack(
                       clipBehavior: Clip.none,
                       children: [
-                        for (final flight in _schedule)
-                          if (controller.positionMs >= flight.item.timeMs &&
-                              controller.positionMs <
-                                  flight.item.timeMs + flight.durationMs)
-                            Positioned(
-                              key: ValueKey('danmaku-item-${flight.item.id}'),
-                              left: 0,
-                              top: 8 + flight.lane * rowHeight,
-                              width: flight.width,
-                              height: rowHeight,
-                              child: _DanmakuMotion(
-                                flight: flight,
-                                width: width,
-                                positionMs: controller.positionMs,
-                                moving: controller.moving,
-                                rate: controller.rate,
-                                revision: controller.motionRevision,
-                                style: danmakuTextStyle(
-                                  widget.style,
-                                  fontSize,
-                                  itemColor: flight.item.color,
-                                ),
-                                scaler: scaler,
-                              ),
+                        for (final active in _active.values)
+                          Positioned(
+                            key: ValueKey(
+                              'danmaku-item-${active.flight.item.id}',
                             ),
+                            left: 0,
+                            top: 8 + active.flight.lane * rowHeight,
+                            width: active.flight.width,
+                            height: rowHeight,
+                            child: _DanmakuMotion(
+                              flight: active.flight,
+                              width: width,
+                              screenMs: screenMs,
+                              spawnScreenMs: active.spawnScreenMs,
+                              moving: controller.moving,
+                              revision: controller.motionRevision,
+                              style: danmakuTextStyle(
+                                widget.style,
+                                fontSize,
+                                itemColor: active.flight.item.color,
+                              ),
+                              scaler: scaler,
+                            ),
+                          ),
                       ],
                     );
                   },
@@ -324,18 +489,18 @@ class _DanmakuMotion extends StatefulWidget {
   const _DanmakuMotion({
     required this.flight,
     required this.width,
-    required this.positionMs,
+    required this.screenMs,
+    required this.spawnScreenMs,
     required this.moving,
-    required this.rate,
     required this.revision,
     required this.style,
     required this.scaler,
   });
   final DanmakuFlight flight;
   final double width;
-  final int positionMs;
+  final int screenMs;
+  final int spawnScreenMs;
   final bool moving;
-  final double rate;
   final int revision;
   final TextStyle style;
   final TextScaler scaler;
@@ -357,12 +522,22 @@ class _DanmakuMotionState extends State<_DanmakuMotion>
   @override
   void didUpdateWidget(_DanmakuMotion oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.revision != widget.revision ||
-        oldWidget.positionMs != widget.positionMs ||
+    final elapsedNow = (widget.screenMs - widget.spawnScreenMs).clamp(
+      0,
+      widget.flight.durationMs,
+    );
+    final elapsedAnimated = (_motion.value * widget.flight.durationMs).round();
+    final needResync =
+        oldWidget.revision != widget.revision ||
+        oldWidget.moving != widget.moving ||
         oldWidget.width != widget.width ||
+        oldWidget.spawnScreenMs != widget.spawnScreenMs ||
         oldWidget.flight.width != widget.flight.width ||
         oldWidget.flight.item.timeMs != widget.flight.item.timeMs ||
-        oldWidget.flight.durationMs != widget.flight.durationMs) {
+        oldWidget.flight.durationMs != widget.flight.durationMs ||
+        (!_motion.isAnimating && widget.moving) ||
+        (elapsedNow - elapsedAnimated).abs() > 450;
+    if (needResync) {
       _sync();
     }
     if (oldWidget.style != widget.style || oldWidget.scaler != widget.scaler) {
@@ -373,20 +548,13 @@ class _DanmakuMotionState extends State<_DanmakuMotion>
   void _sync() {
     _motion.stop();
     final lifetime = widget.flight.durationMs;
-    final elapsed = (widget.positionMs - widget.flight.item.timeMs).clamp(
-      0,
-      lifetime,
-    );
+    final elapsed = (widget.screenMs - widget.spawnScreenMs).clamp(0, lifetime);
     _motion.value = elapsed / lifetime;
     if (widget.moving && elapsed < lifetime) {
+      final step = (lifetime - elapsed).clamp(1, 750);
       _motion.animateTo(
-        (elapsed + 750).clamp(0, lifetime) / lifetime,
-        duration: Duration(
-          microseconds:
-              ((lifetime - elapsed).clamp(1, 750) * 1000 / widget.rate)
-                  .round()
-                  .clamp(1, 86400000000),
-        ),
+        (elapsed + step) / lifetime,
+        duration: Duration(milliseconds: step),
         curve: Curves.linear,
       );
     }

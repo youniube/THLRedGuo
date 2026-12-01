@@ -39,7 +39,7 @@ void main() {
       script.trim(),
     );
     final swift = File(
-      'tvos/THLRedLook/ViewModels/JSSourceService.swift',
+      'tvos/THLRedLook/ViewModels/Settings/JSSourceService.swift',
     ).readAsStringSync();
     expect(
       swift,

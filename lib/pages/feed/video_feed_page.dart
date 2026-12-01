@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:media_kit/media_kit.dart';
 import 'package:THLRedLook/core/feed/video_feed_controller.dart';
 import 'package:THLRedLook/core/feed/feed_playback_policy.dart';
 import 'package:THLRedLook/core/player/playback_surface.dart';
@@ -13,6 +14,7 @@ import 'package:THLRedLook/pages/player/player_page.dart';
 import 'package:THLRedLook/utils/navigation/app_route_observer.dart';
 import 'package:THLRedLook/utils/screen/app_layout.dart';
 import 'package:THLRedLook/views/common/widgets.dart';
+import 'package:THLRedLook/views/feed/feed_player_overlay.dart';
 import 'package:THLRedLook/views/feed/feed_source_sheet.dart';
 
 class VideoFeedScreen extends StatefulWidget {
@@ -21,10 +23,16 @@ class VideoFeedScreen extends StatefulWidget {
     required this.controller,
     required this.active,
     this.onFullscreenChanged,
+    this.playerFactory,
+    this.videoBuilder,
   });
   final VideoFeedController controller;
   final bool active;
   final ValueChanged<bool>? onFullscreenChanged;
+  @visibleForTesting
+  final Player Function()? playerFactory;
+  @visibleForTesting
+  final Widget Function(Widget controls)? videoBuilder;
 
   @override
   State<VideoFeedScreen> createState() => _VideoFeedScreenState();
@@ -40,12 +48,14 @@ class _VideoFeedScreenState extends State<VideoFeedScreen>
   bool _foreground = true;
   int _revision = -1;
   bool _fullscreen = false;
+  bool _chromeVisible = true;
   bool _moving = false;
   VideoFeedController get feed => widget.controller;
 
   void _feedChanged() {
     if (_revision == feed.revision) return;
     _revision = feed.revision;
+    _chromeVisible = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && _pages.hasClients && feed.items.isNotEmpty) {
         _pages.jumpToPage(feed.index);
@@ -142,6 +152,8 @@ class _VideoFeedScreenState extends State<VideoFeedScreen>
           detail: detail,
           initialIndex: index,
           initialPosition: position,
+          playerFactory: widget.playerFactory,
+          videoBuilder: widget.videoBuilder,
           repository: feed.repository,
           store: feed.store,
         );
@@ -265,25 +277,37 @@ class _VideoFeedScreenState extends State<VideoFeedScreen>
     final detail = current ? feed.detail : null;
     if (current && feed.active && detail != null && !feed.loadingDetail) {
       final plan = feed.playbackFor(detail);
-      return PlayerScreen(
-        key: ValueKey((detail.drama.id, plan)),
-        detail: detail,
-        initialIndex: plan.initialIndex,
-        initialPosition: plan.initialPosition,
-        repository: feed.repository,
-        store: feed.store,
-        feed: true,
-        playbackQueue: feed.playback,
-        playbackSurface: _playbackSurface,
-        feedPlayback: plan,
-        onOpenFull: () => unawaited(_openDrama(detail, play: true)),
-        onOpenDetail: () => unawaited(_openDrama(detail)),
-        onPreviewFinished: (stillAllowed) =>
-            _move(1, preview: plan, stillAllowed: stillAllowed),
-        onFullscreenChanged: _fullscreenChanged,
-        onBackgroundWorkAllowed: (allowed) =>
-            feed.setBackgroundWorkAllowed(detail.drama.id, allowed),
-        onSeasonChanged: feed.switchSeason,
+      return NotificationListener<FeedChromeVisibilityNotification>(
+        onNotification: (notification) {
+          if (feed.active &&
+              feed.current?.drama.id == detail.drama.id &&
+              _chromeVisible != notification.visible) {
+            setState(() => _chromeVisible = notification.visible);
+          }
+          return true;
+        },
+        child: PlayerScreen(
+          key: ValueKey((detail.drama.id, plan)),
+          detail: detail,
+          initialIndex: plan.initialIndex,
+          initialPosition: plan.initialPosition,
+          repository: feed.repository,
+          store: feed.store,
+          feed: true,
+          playbackQueue: feed.playback,
+          playbackSurface: _playbackSurface,
+          playerFactory: widget.playerFactory,
+          videoBuilder: widget.videoBuilder,
+          feedPlayback: plan,
+          onOpenFull: () => unawaited(_openDrama(detail, play: true)),
+          onOpenDetail: () => unawaited(_openDrama(detail)),
+          onPreviewFinished: (stillAllowed) =>
+              _move(1, preview: plan, stillAllowed: stillAllowed),
+          onFullscreenChanged: _fullscreenChanged,
+          onBackgroundWorkAllowed: (allowed) =>
+              feed.setBackgroundWorkAllowed(detail.drama.id, allowed),
+          onSeasonChanged: feed.switchSeason,
+        ),
       );
     }
     return ColoredBox(
@@ -368,7 +392,13 @@ class _VideoFeedScreenState extends State<VideoFeedScreen>
                       ),
                     ),
             ),
-            if (!_fullscreen)
+            if (!_fullscreen &&
+                (_chromeVisible ||
+                    !feed.active ||
+                    feed.loadingDetail ||
+                    feed.detail == null ||
+                    feed.moreError != null ||
+                    AppLayout.isTelevision(context)))
               SafeArea(
                 bottom: false,
                 child: Padding(

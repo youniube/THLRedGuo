@@ -1219,6 +1219,44 @@ final class PlaybackTests: XCTestCase {
         print("THL_TV_DISCOVERY_CURSOR scan=true unchangedImport=true recommendations=3 ranking=2 retained=true")
     }
 
+    func testLiveHongguoDownloadAndOfflinePlayback() async throws {
+        try live()
+        await JSSourceService.shared.initialize()
+        let catalog = try await repository.loadCatalog(source: "hongguo", page: 1)
+        let drama = try XCTUnwrap(catalog.items.first)
+        let detail = try await repository.loadDetail(drama: drama)
+        let firstEp = try XCTUnwrap(detail.episodes.first)
+
+        let svc = DownloadService.shared
+        let jobId = "\(detail.drama.id)_\(firstEp.id)"
+        svc.deleteJob(id: jobId)
+        defer { svc.deleteJob(id: jobId) }
+
+        svc.enqueue(drama: detail.drama, episodes: [firstEp])
+
+        let deadline = Date().addingTimeInterval(90)
+        while Date() < deadline {
+            if let job = svc.jobs.first(where: { $0.id == jobId }), job.isCompleted || job.state == "failed" {
+                break
+            }
+            try await Task.sleep(nanoseconds: 500_000_000)
+        }
+
+        let job = try XCTUnwrap(svc.jobs.first(where: { $0.id == jobId }))
+        print("LIVE_DOWNLOAD_JOB state=\(job.state) error=\(job.error) bytes=\(job.bytes) localPath=\(job.localPath ?? "nil")")
+        XCTAssertTrue(job.isCompleted, "Download failed: \(job.error)")
+
+        let localURL = try XCTUnwrap(svc.completedLocalURL(dramaId: detail.drama.id, episodeId: firstEp.id))
+        print("LIVE_DOWNLOAD_LOCAL_URL url=\(localURL.absoluteString)")
+
+        let offlineDetail = DramaDetail(drama: job.drama, episodes: [job.episode], warning: "")
+        let playerModel = try model(offlineDetail)
+        defer { playerModel.onDisappear() }
+        await playerModel.preparePlayback(episodeIndex: job.episode.number)
+        try await ready(playerModel)
+        print("LIVE_OFFLINE_PLAYBACK duration=\(playerModel.duration) currentTime=\(playerModel.currentTime) planURL=\(playerModel.plan?.url ?? "nil")")
+    }
+
 }
 
 @MainActor
@@ -1551,6 +1589,97 @@ final class ContinuousPlaybackTests: XCTestCase {
         XCTAssertEqual(recorder.entries.last?.errorCode, "MEDIA_HTTP_403")
         XCTAssertEqual(recorder.entries.last?.stage, "播放取流 第5集")
     }
+
+    func testSeamlessTransitionCapturesFrameAndPreservesPlayerAcrossSwitch() async throws {
+        let (foreground, _) = try await repository(mode: "normal", long: true)
+        let model = try model(foreground: foreground, preloading: foreground)
+        defer { model.onDisappear() }
+        await model.preparePlayback(episodeIndex: 1)
+        try await wait { model.currentTime > 0.5 && model.isPlaying }
+
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let hostWindow = scene?.windows.first
+        let fallbackWindow = hostWindow == nil ? UIWindow(frame: CGRect(x: 0, y: 0, width: 640, height: 360)) : nil
+        fallbackWindow?.isHidden = false
+        let window = try XCTUnwrap(hostWindow ?? fallbackWindow)
+        let container = AVPlayerContainerView(frame: window.bounds)
+        container.managesPlayback = false
+        window.addSubview(container)
+        container.layoutIfNeeded()
+        defer {
+            container.cleanup()
+            container.removeFromSuperview()
+            fallbackWindow?.isHidden = true
+        }
+        container.player = model.player
+        try await wait { container.playerLayer?.isReadyForDisplay == true }
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        var playerBecameNil = false
+        var itemBecameNilDuringSwitch = false
+        var transitionNotifications = 0
+        var snapshotCapturedSynchronously = false
+        let token = NotificationCenter.default.addObserver(
+            forName: AVPlayerContainerView.willTransitionNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            transitionNotifications += 1
+            if container.hasTransitionSnapshot { snapshotCapturedSynchronously = true }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        let initialItem = model.player?.currentItem
+        let switchTask = Task {
+            await model.selectEpisode(number: 2)
+        }
+        try await wait {
+            if model.player == nil { playerBecameNil = true }
+            if model.player?.currentItem == nil { itemBecameNilDuringSwitch = true }
+            return transitionNotifications >= 1
+        }
+        await switchTask.value
+        try await wait {
+            if model.player == nil { playerBecameNil = true }
+            return model.currentEpisodeIndex == 2 && model.player?.currentItem !== initialItem && model.currentTime > 0.3 && !container.hasTransitionSnapshot
+        }
+        XCTAssertTrue(snapshotCapturedSynchronously)
+        XCTAssertFalse(playerBecameNil)
+        XCTAssertFalse(itemBecameNilDuringSwitch)
+        XCTAssertFalse(model.isSeamlessTransitioning)
+
+        let nextDrama = Drama(id: "synthetic:next", source: "synthetic", sourceId: "next", title: "合成推荐第二部")
+        let nextEpisodes = [Episode(id: "1", title: "第1集", number: 1, raw: try JSONSerialization.data(withJSONObject: ["url": "1"]))]
+        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["THL_SYNTHETIC_VIDEO"])
+        let url = URL(fileURLWithPath: path)
+        VideoCacheManager.shared.preload(asset: AVURLAsset(url: url), for: url.absoluteString, namespace: "feed")
+        let preloadedPlan = PlaybackPlan(url: url.absoluteString, quality: 480, expiresAt: Int64(Date().addingTimeInterval(60).timeIntervalSince1970 * 1000))
+
+        let previousFeedPlayer = try XCTUnwrap(model.player)
+        snapshotCapturedSynchronously = false
+        await model.switchFeedDrama(drama: nextDrama, allEpisodes: nextEpisodes, initialEpisodeIndex: 1, initialPosition: 0, preloadedPlan: preloadedPlan)
+        container.player = model.player
+        XCTAssertTrue(snapshotCapturedSynchronously)
+        XCTAssertNotNil(model.player)
+        XCTAssertTrue(model.player !== previousFeedPlayer)
+        try await wait { !container.hasTransitionSnapshot && model.currentTime > 0.2 && model.isPlaying }
+        XCTAssertFalse(model.isSeamlessTransitioning)
+
+        let (slowRepo, _) = try await repository(mode: "slowSecond", long: true)
+        let slowModel = try self.model(foreground: slowRepo, preloading: slowRepo)
+        defer { slowModel.onDisappear() }
+        await slowModel.preparePlayback(episodeIndex: 1)
+        try await wait { slowModel.currentTime > 0.5 && slowModel.isPlaying }
+        container.player = slowModel.player
+        try await wait { container.playerLayer?.isReadyForDisplay == true }
+        let slowTask = Task { await slowModel.selectEpisode(number: 2) }
+        try await wait { container.hasTransitionSnapshot && slowModel.isSeamlessTransitioning }
+        XCTAssertNotNil(slowModel.player)
+        XCTAssertNotNil(slowModel.player?.currentItem)
+        await slowTask.value
+        try await wait { slowModel.currentEpisodeIndex == 2 && slowModel.currentTime > 0.2 && !container.hasTransitionSnapshot }
+        XCTAssertFalse(slowModel.isSeamlessTransitioning)
+    }
 }
 
 private final class OfficialModelFailureProtocol: URLProtocol {
@@ -1722,5 +1851,591 @@ final class DanmakuRenderingTests: XCTestCase {
         try await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertEqual(try capture("cleared").1, 0)
         print("THL_DANMAKU_RENDER pixels=\(first.1) movement=\(first.0-second.0) pauseDrift=\(abs(still.0-paused.0)) cleared=true")
+    }
+}
+
+// MARK: - 视频控制默认播放速率测试类
+@MainActor
+final class PlaybackRateSettingsTests: XCTestCase {
+    // 1. 验证 LocalStore 默认播放速率的初始默认值、更新持久化与边界防御
+    func testDefaultPlaybackRatePersistenceAndValidation() {
+        let suiteName = "PlaybackRateSettingsTests_\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+        let store = LocalStore(defaults: testDefaults, cloudUpload: { _ in })
+
+        // 默认应当为 1.0 标准速率
+        XCTAssertEqual(store.defaultPlaybackRate, 1.0, accuracy: 0.001)
+
+        // 设置为 1.5 倍速
+        store.setDefaultPlaybackRate(1.5)
+        XCTAssertEqual(store.defaultPlaybackRate, 1.5, accuracy: 0.001)
+
+        // 重新从存储中读取，验证持久化生效
+        let reloadedStore = LocalStore(defaults: testDefaults, cloudUpload: { _ in })
+        XCTAssertEqual(reloadedStore.defaultPlaybackRate, 1.5, accuracy: 0.001)
+
+        // 设置为 1.25 倍速
+        store.setDefaultPlaybackRate(1.25)
+        XCTAssertEqual(store.defaultPlaybackRate, 1.25, accuracy: 0.001)
+
+        // 越界值防护：小于 0.5 或大于 3.0 的非法值应当被拒绝，保持当前值不变
+        store.setDefaultPlaybackRate(-1.0)
+        XCTAssertEqual(store.defaultPlaybackRate, 1.25, accuracy: 0.001)
+
+        store.setDefaultPlaybackRate(5.0)
+        XCTAssertEqual(store.defaultPlaybackRate, 1.25, accuracy: 0.001)
+    }
+
+    // 2. 验证 PlayerViewModel 初始化时自动应用 LocalStore 中的默认播放速率
+    func testPlayerViewModelAppliesDefaultPlaybackRateOnInit() {
+        let suiteName = "PlaybackRateSettingsTests_\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+        let drama = Drama(id: "rate_test_drama", source: "hongguo", title: "倍速测试剧", cover: "", episodes: 10)
+        let episodes = (1...10).map { Episode(id: "ep_\($0)", title: "第\($0)集", number: $0) }
+
+        let store = LocalStore(defaults: testDefaults, cloudUpload: { _ in })
+        store.setDefaultPlaybackRate(1.5)
+
+        // 实例化播放器，验证 playbackRate 自动使用 1.5
+        let vm = PlayerViewModel(
+            drama: drama,
+            allEpisodes: episodes,
+            initialEpisodeIndex: 1,
+            store: store
+        )
+        XCTAssertEqual(Double(vm.playbackRate), 1.5, accuracy: 0.001, "播放器初始化应自动继承设置中的默认倍速 1.5x")
+
+        // 播放中临时切换为 2.0x
+        vm.setRate(2.0)
+        XCTAssertEqual(Double(vm.playbackRate), 2.0, accuracy: 0.001, "播放中临时切倍速应生效")
+
+        // 全局默认倍速依然应当是 1.5x
+        XCTAssertEqual(store.defaultPlaybackRate, 1.5, accuracy: 0.001, "临时切倍速不应覆盖全局设置")
+
+        // 当用户将默认速率改为 1.25 时，新进入的播放器应为 1.25
+        store.setDefaultPlaybackRate(1.25)
+        let vm2 = PlayerViewModel(
+            drama: drama,
+            allEpisodes: episodes,
+            initialEpisodeIndex: 1,
+            store: store
+        )
+        XCTAssertEqual(Double(vm2.playbackRate), 1.25, accuracy: 0.001, "重新进入视频后应采用最新配置的 1.25x 速率")
+    }
+
+    // 3. 验证 SettingsCategory 包含「视频控制」且位置与信息完整
+    func testSettingsCategoryPlaybackConfiguration() {
+        let all = SettingsCategory.allCases
+        XCTAssertTrue(all.contains(.playback), "设置分类必须包含 .playback 视频控制")
+
+        let playbackCat = SettingsCategory.playback
+        XCTAssertEqual(playbackCat.title, "视频控制")
+        XCTAssertFalse(playbackCat.subtitle.isEmpty)
+        XCTAssertFalse(playbackCat.icon.isEmpty)
+
+        // 验证排在站源管理之后，为高频操作项
+        if let sourcesIndex = all.firstIndex(of: .sources),
+           let playbackIndex = all.firstIndex(of: .playback) {
+            XCTAssertEqual(playbackIndex, sourcesIndex + 1, "视频控制应紧随站源管理之后排列")
+        }
+    }
+}
+
+// MARK: - 暂停后秒控恢复与缓冲防抖测试
+@MainActor
+final class PauseResumePlaybackTests: XCTestCase {
+    private final class SpyAVPlayer: AVPlayer {
+        var playCalls = 0
+        var pauseCalls = 0
+        var playImmediatelyRates: [Float] = []
+
+        override func play() {
+            playCalls += 1
+            super.play()
+        }
+
+        override func pause() {
+            pauseCalls += 1
+            super.pause()
+        }
+
+        override func playImmediately(atRate rate: Float) {
+            playImmediatelyRates.append(rate)
+            super.playImmediately(atRate: rate)
+        }
+    }
+
+    func testTogglePlayPauseUsesPlayImmediatelyAndDebouncesTransientBuffering() async throws {
+        let suiteName = "PauseResumePlaybackTests_\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+        let store = LocalStore(defaults: testDefaults, cloudUpload: { _ in })
+        store.setDefaultPlaybackRate(1.5)
+        let drama = Drama(id: "pause_resume_test", source: "hongguo", title: "秒控恢复测试剧", cover: "", episodes: 2)
+        let episodes = (1...2).map { Episode(id: "ep_\($0)", title: "第\($0)集", number: $0) }
+
+        let vm = PlayerViewModel(drama: drama, allEpisodes: episodes, initialEpisodeIndex: 1, store: store)
+        defer { vm.onDisappear() }
+
+        let spy = SpyAVPlayer()
+        vm.player = spy
+        vm.isLoading = false
+        XCTAssertTrue(vm.wantsPlayback)
+
+        // 暂停：应当调用 pause，且清空缓冲状态
+        vm.togglePlayPause()
+        XCTAssertFalse(vm.wantsPlayback)
+        XCTAssertEqual(spy.pauseCalls, 1)
+        XCTAssertFalse(vm.isBuffering)
+
+        // 暂停期间即使上报缓冲状态，也不应弹出缓冲提示
+        vm.applyObservedBuffering(true, debounceNanoseconds: 40_000_000)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertFalse(vm.isBuffering)
+
+        // 超过防抖节流间隔后立即恢复播放：仅走 playImmediately，绝不再调 play()
+        try await Task.sleep(nanoseconds: 320_000_000)
+        vm.togglePlayPause()
+        XCTAssertTrue(vm.wantsPlayback)
+        XCTAssertEqual(spy.playCalls, 0, "恢复播放只能使用 playImmediately，不可紧跟 play() 重置等待队列")
+        XCTAssertEqual(spy.playImmediatelyRates, [1.5])
+
+        // 恢复瞬间的短暂缓冲窗口内不闪烁“正在缓冲”
+        vm.applyObservedBuffering(true, debounceNanoseconds: 120_000_000)
+        XCTAssertFalse(vm.isBuffering)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(vm.isBuffering)
+
+        // 若在防抖窗口内完成同步恢复，后续不会补发缓冲遮罩
+        vm.applyObservedBuffering(false, debounceNanoseconds: 120_000_000)
+        try await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertFalse(vm.isBuffering)
+
+        // 若确实持续缓冲超过防抖阈值，则正常展示；暂停后立刻清除
+        vm.applyObservedBuffering(true, debounceNanoseconds: 60_000_000)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertTrue(vm.isBuffering)
+
+        try await Task.sleep(nanoseconds: 250_000_000)
+        vm.togglePlayPause()
+        XCTAssertFalse(vm.wantsPlayback)
+        XCTAssertFalse(vm.isBuffering)
+    }
+
+    func testRemoteCoordinatorCachesAudioSessionConfiguration() async {
+        let coordinator = PlayerRemoteCommandCoordinator()
+        XCTAssertFalse(coordinator.isAudioSessionConfigured)
+        await coordinator.configureAudioSession()
+        XCTAssertTrue(coordinator.isAudioSessionConfigured)
+        coordinator.teardown()
+        XCTAssertFalse(coordinator.isAudioSessionConfigured)
+    }
+}
+
+// MARK: - 下一集提前预缓冲与零 Loading 无缝连播测试
+@MainActor
+final class PrefetchSeamlessPlaybackTests: XCTestCase {
+    private var tempDirs: [URL] = []
+
+    override func tearDown() {
+        tempDirs.forEach { try? FileManager.default.removeItem(at: $0) }
+        tempDirs = []
+        super.tearDown()
+    }
+
+    private func writeSyntheticMP4(durationSeconds: Double = 2.0) async throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("PrefetchTest_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        tempDirs.append(dir)
+        let outputURL = dir.appendingPathComponent("clip.mp4")
+
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        let width = 64
+        let height = 64
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height
+            ]
+        )
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+
+        let fps: Int32 = 15
+        let totalFrames = Int(durationSeconds * Double(fps))
+        var frameIndex = 0
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let queue = DispatchQueue(label: "PrefetchTest.VideoWriter")
+            input.requestMediaDataWhenReady(on: queue) {
+                while input.isReadyForMoreMediaData {
+                    if frameIndex >= totalFrames {
+                        input.markAsFinished()
+                        continuation.resume()
+                        return
+                    }
+                    var pb: CVPixelBuffer?
+                    CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, nil, &pb)
+                    if let pb {
+                        adaptor.append(pb, withPresentationTime: CMTime(value: CMTimeValue(frameIndex), timescale: fps))
+                    }
+                    frameIndex += 1
+                }
+            }
+        }
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+        return outputURL
+    }
+
+    func testPrefetchWarmsSilentPlayerAndAutoAdvanceNextEpisodeHasNoLoading() async throws {
+        let ep1URL = try await writeSyntheticMP4(durationSeconds: 2.4)
+        let ep2URL = try await writeSyntheticMP4(durationSeconds: 2.0)
+
+        let bridgeDir = FileManager.default.temporaryDirectory.appendingPathComponent("PrefetchBridge_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: bridgeDir, withIntermediateDirectories: true)
+        tempDirs.append(bridgeDir)
+
+        let encoded1 = String(decoding: try JSONSerialization.data(withJSONObject: ep1URL.absoluteString, options: .fragmentsAllowed), as: UTF8.self)
+        let encoded2 = String(decoding: try JSONSerialization.data(withJSONObject: ep2URL.absoluteString, options: .fragmentsAllowed), as: UTF8.self)
+        let script = """
+        const meta={id:'prefetch_synth',name:'PrefetchSynth',version:'1.0.0'};
+        const spider={
+          play:async function(flag,id){
+            return {url:(id==='2'?\(encoded2):\(encoded1)),quality:720,expiresAt:Date.now()+60000};
+          }
+        };
+        """
+        let bridge = NativeBridge(baseDirectory: bridgeDir, diagnosticContext: "预缓冲无缝连播测试", persistentDeviceSession: false)
+        _ = try await bridge.request(action: "jsSource.saveAndLoad", payload: ["fileName": "prefetch_synth.js", "script": script])
+        let repo = NativeRepository(bridge: bridge, playbackBridge: bridge)
+
+        let suiteName = "PrefetchSeamlessTests_\(UUID().uuidString)"
+        let testDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+        let store = LocalStore(defaults: testDefaults, cloudUpload: { _ in })
+
+        let drama = Drama(id: "prefetch_synth:d1", source: "prefetch_synth", sourceId: "d1", title: "预加载测试剧", episodes: 2)
+        let raw1 = try JSONSerialization.data(withJSONObject: ["url": "1"])
+        let raw2 = try JSONSerialization.data(withJSONObject: ["url": "2"])
+        let episodes = [
+            Episode(id: "1", title: "第1集", number: 1, raw: raw1),
+            Episode(id: "2", title: "第2集", number: 2, raw: raw2)
+        ]
+
+        let vm = PlayerViewModel(
+            drama: drama,
+            allEpisodes: episodes,
+            initialEpisodeIndex: 1,
+            repository: repo,
+            preloadingRepository: repo,
+            store: store
+        )
+        defer { vm.onDisappear() }
+
+        await vm.preparePlayback(episodeIndex: 1)
+
+        // 等待第1集起播并播放过1.5秒，且自动完成第2集衔接切换（中间不得因为第2集消费预热而进入 isLoading=true）
+        let deadline1 = Date().addingTimeInterval(12)
+        var switchedToEp2 = false
+        var observedLoadingDuringEp2Switch = false
+        while Date() < deadline1 {
+            if vm.currentEpisodeIndex == 2 {
+                switchedToEp2 = true
+                if vm.isLoading { observedLoadingDuringEp2Switch = true }
+                if vm.isPlaying && vm.currentTime > 0.15 {
+                    break
+                }
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        XCTAssertTrue(switchedToEp2, "第1集播完后应自动连播第2集")
+        XCTAssertFalse(observedLoadingDuringEp2Switch, "消费提前预热的下一集播放器时不应弹出 isLoading 遮罩")
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertEqual(vm.currentEpisodeIndex, 2)
+        let activePlayer = try XCTUnwrap(vm.player)
+        XCTAssertFalse(activePlayer.isMuted, "切入第2集后预热播放器必须取消静音")
+        XCTAssertEqual(activePlayer.volume, 1.0, accuracy: 0.01)
+    }
+
+    func testPrefetchCoordinatorClearsUnusedWarmPlayerResources() async throws {
+        let epURL = try await writeSyntheticMP4(durationSeconds: 1.0)
+        let bridgeDir = FileManager.default.temporaryDirectory.appendingPathComponent("PrefetchClear_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: bridgeDir, withIntermediateDirectories: true)
+        tempDirs.append(bridgeDir)
+        let encoded = String(decoding: try JSONSerialization.data(withJSONObject: epURL.absoluteString, options: .fragmentsAllowed), as: UTF8.self)
+        let script = """
+        const meta={id:'prefetch_clear',name:'PrefetchClear',version:'1.0.0'};
+        const spider={play:async function(){return {url:\(encoded),quality:480,expiresAt:Date.now()+60000};}};
+        """
+        let bridge = NativeBridge(baseDirectory: bridgeDir, diagnosticContext: "预加载清理测试", persistentDeviceSession: false)
+        _ = try await bridge.request(action: "jsSource.saveAndLoad", payload: ["fileName": "prefetch_clear.js", "script": script])
+        let repo = NativeRepository(bridge: bridge, playbackBridge: bridge)
+
+        let coordinator = PlayerPrefetchCoordinator(preloadingRepository: repo)
+        let drama = Drama(id: "prefetch_clear:d1", source: "prefetch_clear", sourceId: "d1", title: "清理测试剧", episodes: 2)
+        let ep2 = Episode(id: "2", title: "第2集", number: 2, raw: try JSONSerialization.data(withJSONObject: ["url": "2"]))
+
+        coordinator.prefetchNextEpisode(nextEpisodeNumber: 2, allEpisodes: [ep2], drama: drama, requestedQuality: 0, playbackRate: 1.0, generation: 1)
+
+        let deadline = Date().addingTimeInterval(6)
+        while coordinator.preloadedEpisode == nil && Date() < deadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let preloaded = try XCTUnwrap(coordinator.preloadedEpisode)
+        let warmPlayer = try XCTUnwrap(preloaded.player)
+        XCTAssertTrue(warmPlayer.isMuted)
+        XCTAssertEqual(warmPlayer.volume, 0.0, accuracy: 0.001)
+        XCTAssertNotNil(warmPlayer.currentItem)
+
+        // 清晰度不匹配不可消费
+        XCTAssertNil(coordinator.consumePreloaded(for: 2, dramaId: drama.id, requestedQuality: 1080, currentDecryptedURL: nil))
+
+        // 清理必须同步卸载 warmPlayer 上的 currentItem
+        coordinator.clearPreloaded(currentDecryptedURL: nil)
+        XCTAssertNil(coordinator.preloadedEpisode)
+        XCTAssertNil(warmPlayer.currentItem)
+    }
+}
+
+// MARK: - 遥控器轻触 Select 区域行为设置与唤醒交互测试
+@MainActor
+final class RemoteTouchBehaviorTests: XCTestCase {
+    func testRemoteTouchBehaviorPersistenceAndDefault() {
+        let suiteName = "RemoteTouchBehaviorTests_\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+        let store = LocalStore(defaults: testDefaults, cloudUpload: { _ in })
+        // 默认必须为轻触直接弹出控制器
+        XCTAssertEqual(store.remoteTouchBehavior, .showControls)
+
+        // 切换到轻触控制播放器进度并持久化校验
+        store.setRemoteTouchBehavior(.controlProgress)
+        XCTAssertEqual(store.remoteTouchBehavior, .controlProgress)
+
+        let reloaded = LocalStore(defaults: testDefaults, cloudUpload: { _ in })
+        XCTAssertEqual(reloaded.remoteTouchBehavior, .controlProgress)
+
+        // 切回弹出控制器
+        store.setRemoteTouchBehavior(.showControls)
+        XCTAssertEqual(store.remoteTouchBehavior, .showControls)
+    }
+
+    func testTouchCapturingViewCanBecomeFocusedAndSeparatesTouchTapFromPhysicalSelect() {
+        let view = TVTouchCapturingView(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        XCTAssertTrue(view.canBecomeFocused, "唤醒区必须可聚焦以接收遥控器 indirect 轻触事件")
+        XCTAssertTrue(view.isAccessibilityElement)
+        XCTAssertEqual(view.accessibilityIdentifier, "player.wake")
+        XCTAssertTrue(view.accessibilityTraits.contains(.button))
+
+        var touchTapCount = 0
+        var selectPressCount = 0
+        view.onTouchTap = { touchTapCount += 1 }
+        view.onSelect = { selectPressCount += 1 }
+
+        // 1. 纯轻触识别回调
+        view.handleIndirectTouchTap()
+        XCTAssertEqual(touchTapCount, 1)
+        XCTAssertEqual(selectPressCount, 0)
+
+        // 2. 物理按下 Select 后，防抖窗口内不重复触发轻触回调
+        view.handleSelectPress()
+        view.handleIndirectTouchTap()
+        XCTAssertEqual(selectPressCount, 1)
+        XCTAssertEqual(touchTapCount, 1)
+    }
+
+    func testWakeAreaHostingExposesPlayerWakeFocusTargetAndDispatchesBySetting() async throws {
+        let suiteName = "WakeFocusTest_\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+        let store = LocalStore(defaults: testDefaults, cloudUpload: { _ in })
+
+        var touchTaps = 0
+        let host = UIHostingController(rootView: TVPlayerWakeAreaView(
+            playbackAccessibilityValue: "测试剧 · 第 1 集 · 播放中",
+            onQuickSeek: { _ in },
+            onPanBegan: {},
+            onPanChanged: { _ in },
+            onPanEnded: {},
+            onUpCommand: {},
+            onDownCommand: {},
+            onSelect: {},
+            onTouchTap: { touchTaps += 1 },
+            onMenu: {},
+            onMoveCommand: { _ in }
+        ))
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let hostWindow = scene?.windows.first
+        let fallbackWindow = hostWindow == nil ? UIWindow(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080)) : nil
+        fallbackWindow?.isHidden = false
+        let window = try XCTUnwrap(hostWindow ?? fallbackWindow)
+        host.view.frame = window.bounds
+        window.addSubview(host.view)
+        defer {
+            host.view.removeFromSuperview()
+            fallbackWindow?.isHidden = true
+        }
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        func findTouchView(in root: UIView) -> TVTouchCapturingView? {
+            if let v = root as? TVTouchCapturingView { return v }
+            for sub in root.subviews {
+                if let found = findTouchView(in: sub) { return found }
+            }
+            return nil
+        }
+
+        let capturing = try XCTUnwrap(findTouchView(in: host.view))
+        XCTAssertEqual(capturing.accessibilityIdentifier, "player.wake")
+        XCTAssertTrue(capturing.canBecomeFocused)
+        capturing.handleIndirectTouchTap()
+        XCTAssertEqual(touchTaps, 1)
+        XCTAssertEqual(store.remoteTouchBehavior, .showControls)
+    }
+}
+
+@MainActor
+final class DrawerEventIsolationTests: XCTestCase {
+    func testAllDrawersBlockWakeAreaAndPictureInteractionCommands() {
+        let suiteName = "DrawerIsolation_\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = LocalStore(defaults: defaults, cloudUpload: { _ in })
+        let drama = Drama(id: "d1", title: "测试短剧")
+        let episodes = [
+            Episode(id: "e1", title: "第 1 集", number: 1),
+            Episode(id: "e2", title: "第 2 集", number: 2),
+        ]
+        let model = PlayerViewModel(
+            drama: drama,
+            allEpisodes: episodes,
+            initialShowControls: false,
+            store: store
+        )
+        defer { model.onDisappear() }
+
+        // 无浮层且控制栏隐藏时允许底层唤醒与画面快捷键
+        XCTAssertFalse(model.isAnyDrawerVisible)
+        XCTAssertTrue(model.shouldShowWakeArea(isInteractive: true, isShowingInPiP: false))
+        XCTAssertTrue(model.canHandlePictureMoveCommand(isInteractive: true, isSwitchingFeed: false))
+        XCTAssertTrue(model.canHandlePicturePanGesture())
+        XCTAssertTrue(model.canHandlePicturePlayPauseCommand())
+
+        let drawerToggles: [(String, (Bool) -> Void)] = [
+            ("episode", { model.isEpisodeDrawerVisible = $0 }),
+            ("comment", { model.isCommentDrawerVisible = $0 }),
+            ("danmaku", { model.isDanmakuSettingsVisible = $0 }),
+            ("speed", { model.isSpeedSheetVisible = $0 }),
+            ("quality", { model.isQualitySheetVisible = $0 }),
+        ]
+
+        for (name, toggle) in drawerToggles {
+            for controlsVisible in [false, true] {
+                model.isControlsVisible = controlsVisible
+                toggle(true)
+
+                XCTAssertTrue(model.isAnyDrawerVisible, "\(name) drawer should activate isAnyDrawerVisible")
+                XCTAssertFalse(model.shouldShowWakeArea(isInteractive: true, isShowingInPiP: false), "\(name) drawer must suppress wake area (controlsVisible=\(controlsVisible))")
+                XCTAssertFalse(model.shouldShowControlsOverlay(isShowingInPiP: false), "\(name) drawer must hide controls overlay focus tree")
+                model.errorMessage = "播放失败"
+                XCTAssertFalse(model.shouldShowErrorOverlay, "\(name) drawer must suppress error overlay focus stealing")
+                model.errorMessage = nil
+                XCTAssertFalse(model.canHandlePictureMoveCommand(isInteractive: true, isSwitchingFeed: false), "\(name) drawer must block picture move command")
+                XCTAssertFalse(model.canHandlePicturePanGesture(), "\(name) drawer must block picture pan scrubbing")
+                XCTAssertFalse(model.canHandlePicturePlayPauseCommand(), "\(name) drawer must block picture play/pause command")
+
+                toggle(false)
+                XCTAssertFalse(model.isAnyDrawerVisible, "\(name) drawer should clear after closing")
+            }
+        }
+
+        // 所有浮层关闭且控制栏隐藏后恢复正常
+        model.isControlsVisible = false
+        XCTAssertTrue(model.shouldShowWakeArea(isInteractive: true, isShowingInPiP: false))
+        XCTAssertTrue(model.canHandlePictureMoveCommand(isInteractive: true, isSwitchingFeed: false))
+        XCTAssertTrue(model.canHandlePicturePanGesture())
+        XCTAssertTrue(model.canHandlePicturePlayPauseCommand())
+    }
+
+    func testPlayerViewWithInitialCommentOrEpisodeDrawerNeverMountsWakeArea() async throws {
+        let drama = Drama(id: "d-host", title: "测试短剧")
+        let episodes = [Episode(id: "e1", title: "第 1 集", number: 1)]
+
+        func findTouchView(in root: UIView) -> TVTouchCapturingView? {
+            if let v = root as? TVTouchCapturingView { return v }
+            for sub in root.subviews {
+                if let found = findTouchView(in: sub) { return found }
+            }
+            return nil
+        }
+
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let hostWindow = scene?.windows.first
+        let fallbackWindow = hostWindow == nil ? UIWindow(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080)) : nil
+        fallbackWindow?.isHidden = false
+        let window = try XCTUnwrap(hostWindow ?? fallbackWindow)
+        defer { fallbackWindow?.isHidden = true }
+
+        // 1. 评论抽屉初始开启时不挂载唤醒区
+        let commentHost = UIHostingController(rootView: TVPlayerView(
+            drama: drama,
+            episodes: episodes,
+            initialShowControls: false,
+            initialShowCommentDrawer: true
+        ))
+        commentHost.view.frame = window.bounds
+        window.addSubview(commentHost.view)
+        commentHost.view.setNeedsLayout()
+        commentHost.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertNil(findTouchView(in: commentHost.view), "打开评论浮层时绝不能挂载 TVTouchCapturingView")
+        commentHost.view.removeFromSuperview()
+
+        // 2. 选集抽屉初始开启时不挂载唤醒区
+        let episodeHost = UIHostingController(rootView: TVPlayerView(
+            drama: drama,
+            episodes: episodes,
+            initialShowControls: false,
+            initialShowDrawer: true
+        ))
+        episodeHost.view.frame = window.bounds
+        window.addSubview(episodeHost.view)
+        episodeHost.view.setNeedsLayout()
+        episodeHost.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertNil(findTouchView(in: episodeHost.view), "打开选集浮层时绝不能挂载 TVTouchCapturingView")
+        episodeHost.view.removeFromSuperview()
+
+        // 3. 无任何浮层且控制栏隐藏时正常挂载唤醒区
+        let cleanHost = UIHostingController(rootView: TVPlayerView(
+            drama: drama,
+            episodes: episodes,
+            initialShowControls: false
+        ))
+        cleanHost.view.frame = window.bounds
+        window.addSubview(cleanHost.view)
+        cleanHost.view.setNeedsLayout()
+        cleanHost.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertNotNil(findTouchView(in: cleanHost.view), "无浮层且无控制栏时应挂载 TVTouchCapturingView")
+        cleanHost.view.removeFromSuperview()
     }
 }

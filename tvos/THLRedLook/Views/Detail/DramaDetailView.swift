@@ -43,7 +43,7 @@ public struct DramaDetailView: View {
 
     public var body: some View {
         detailBody.onChange(of: accountLibrary.libraryVersion) { _, _ in viewModel.refreshWatchHistory() }.overlay(alignment: .top) {
-            if let error = accountLibrary.libraryWriteError { Text(error).font(.system(size: 29)).foregroundStyle(.orange).padding(24).background(.black.opacity(0.8)) }
+            if let error = accountLibrary.libraryWriteError { Text(error).font(.system(size: 29)).foregroundStyle(TVColors.orange).padding(24).background(TVColors.black.opacity(0.8)) }
         }
     }
 
@@ -52,10 +52,10 @@ public struct DramaDetailView: View {
             // 背景沉浸式深邃氛围底色（受 GeometryReader 严格限制，杜绝图片撑大溢出）
             GeometryReader { geo in
                 ZStack {
-                    Color.black
+                    TVColors.black
 
                     LinearGradient(
-                        colors: [TVColors.detailTopGradient, Color.black],
+                        colors: [TVColors.detailTopGradient, TVColors.black],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
@@ -123,7 +123,7 @@ public struct DramaDetailView: View {
                                                 isExternalFocused: focusedTarget == .season(index),
                                                 onUpCommand: {
 
-                                                    focus(.play, with: scrollProxy)
+                                                    focus(viewModel.isUpcoming ? .reserve : .play, with: scrollProxy)
                                                 },
                                                 onDownCommand: {
 
@@ -134,7 +134,7 @@ public struct DramaDetailView: View {
                                                     }
                                                 }
                                             ) {
-                                                if !item.isCurrent && item.playable {
+                                                if !item.isCurrent {
                                                     Task {
                                                         focus(.season(index), with: scrollProxy)
                                                         await viewModel.switchToDrama(item.drama)
@@ -159,6 +159,52 @@ public struct DramaDetailView: View {
                             Divider()
                                 .padding(.vertical, 4)
 
+                            if detail.episodes.isEmpty && (detail.drama.releaseStatus == "upcoming" || !detail.drama.onlineDate.isEmpty) {
+                                let subscribed = accountLibrary.socialState(detail.drama)?.onlineSubscribed ?? false
+                                VStack(alignment: .leading, spacing: 18) {
+                                    HStack(spacing: 16) {
+                                        Image(systemName: subscribed ? "bell.badge.fill" : "calendar.badge.clock")
+                                            .font(.system(size: 36))
+                                            .foregroundColor(TVColors.primary)
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            Text("待上线 · 敬请期待")
+                                                .font(.title2.bold())
+                                                .foregroundColor(TVColors.white)
+                                            Text("当前剧集尚未正式上线，暂无可播放正片。点击上方「\(subscribed ? "已预约" : "立即预约")」关注开播动态。")
+                                                .font(.callout)
+                                                .foregroundColor(TVColors.secondary)
+                                        }
+                                    }
+                                    HStack(spacing: 24) {
+                                        if !detail.drama.onlineDate.isEmpty {
+                                            Label("预计上线：\(detail.drama.onlineDate)", systemImage: "clock")
+                                                .font(.callout)
+                                                .foregroundColor(TVColors.white.opacity(0.9))
+                                        }
+                                        if !detail.drama.heat.isEmpty {
+                                            Label("预约热度：\(detail.drama.formattedHeat)", systemImage: "flame.fill")
+                                                .font(.callout)
+                                                .foregroundColor(TVColors.orange)
+                                        }
+                                        if accountLibrary.loggedIn {
+                                            Label(subscribed ? "状态：已预约" : "状态：未预约", systemImage: subscribed ? "checkmark.circle.fill" : "bell")
+                                                .font(.callout)
+                                                .foregroundColor(subscribed ? TVColors.green : TVColors.secondary)
+                                        }
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(28)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 20)
+                                        .fill(TVColors.detailCardBg.opacity(0.65))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 20)
+                                                .stroke(TVColors.white.opacity(0.12), lineWidth: 1)
+                                        )
+                                )
+                                .accessibilityIdentifier("detail.upcomingCard")
+                            } else {
                             // 选集区
                             VStack(alignment: .leading, spacing: 24) {
                                 Text("选集播放")
@@ -231,22 +277,23 @@ public struct DramaDetailView: View {
                                     )
                                 }
                             }
+                            }
                         } else if viewModel.isLoading {
                             VStack(alignment: .leading, spacing: 20) {
                                 Text("选集播放")
                                     .font(.title2)
                                     .bold()
-                                    .foregroundColor(.white.opacity(0.85))
+                                    .foregroundColor(TVColors.white.opacity(0.85))
 
                                 HStack(spacing: 16) {
                                     ForEach(1...8, id: \.self) { idx in
                                         RoundedRectangle(cornerRadius: 12)
-                                            .fill(Color.white.opacity(0.06))
+                                            .fill(TVColors.white.opacity(0.06))
                                             .frame(width: 86, height: 64)
                                             .overlay(
                                                 Text("\(idx)")
                                                     .font(.system(size: 18, weight: .semibold))
-                                                    .foregroundColor(.white.opacity(0.2))
+                                                    .foregroundColor(TVColors.white.opacity(0.2))
                                             )
                                     }
                                 }
@@ -269,7 +316,7 @@ public struct DramaDetailView: View {
                     if hasDetail {
                         withAnimation(.easeInOut(duration: 0.35)) {}
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                            focus(.play, with: scrollProxy)
+                            focus(viewModel.isUpcoming ? .reserve : .play, with: scrollProxy)
                         }
                     }
                 }
@@ -284,7 +331,7 @@ public struct DramaDetailView: View {
                         selectedEpisodeNumber = entry.episode
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                        focus(.play, with: scrollProxy)
+                        focus(viewModel.isUpcoming ? .reserve : .play, with: scrollProxy)
                     }
                 }
             }
@@ -325,10 +372,13 @@ public struct DramaDetailView: View {
             returningEpisode = nil
             DispatchQueue.main.async { returningEpisode = number }
         }) { wrapper in
-            if let detail = viewModel.detail {
+            let sessionFallback = TVPictureInPictureCoordinator.shared.currentSession
+            let resolvedDrama = viewModel.detail?.drama ?? currentDrama
+            let resolvedEpisodes = viewModel.detail?.episodes ?? (sessionFallback?.drama.id == currentDrama.id ? (sessionFallback?.allEpisodes ?? []) : [])
+            if !resolvedEpisodes.isEmpty {
                 TVPlayerView(
-                    drama: detail.drama,
-                    episodes: detail.episodes,
+                    drama: resolvedDrama,
+                    episodes: resolvedEpisodes,
                     initialEpisodeIndex: wrapper.index,
                     initialPosition: resumePosition,
                     onDismiss: {
@@ -354,7 +404,11 @@ public struct DramaDetailView: View {
             }
         }
         .onReceive(TVPictureInPictureCoordinator.shared.$shouldRestoreFullScreen) { shouldRestore in
-            guard shouldRestore, let session = TVPictureInPictureCoordinator.shared.currentSession else { return }
+            guard shouldRestore,
+                  !showingAnchorDetail,
+                  !viewModel.needsLoginForReserve,
+                  playingEpisodeIndex == nil,
+                  let session = TVPictureInPictureCoordinator.shared.currentSession else { return }
             if session.drama.id == viewModel.drama.id {
                 NSLog("🎯 [DramaDetailView] 接管画中画恢复全屏: drama='%@', episode=%d", session.drama.title, session.episodeIndex)
                 TVPictureInPictureCoordinator.shared.markRestoreHandled()
@@ -368,17 +422,17 @@ public struct DramaDetailView: View {
                 HStack(spacing: 12) {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 24))
-                        .foregroundColor(.green)
+                        .foregroundColor(TVColors.green)
                     Text("全剧集已安排后台下载，您可在「下载」标签页查看。")
                         .font(.system(size: 20, weight: .medium))
-                        .foregroundColor(.white)
+                        .foregroundColor(TVColors.white)
                 }
                 .padding(.horizontal, 28)
                 .padding(.vertical, 18)
                 .background(
                     Capsule()
                         .fill(TVColors.detailCardBg.opacity(0.95))
-                        .shadow(color: .black.opacity(0.5), radius: 10, y: 5)
+                        .shadow(color: TVColors.black.opacity(0.5), radius: 10, y: 5)
                 )
                 .padding(.bottom, 60)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -389,12 +443,50 @@ public struct DramaDetailView: View {
                         }
                     }
                 }
+            } else if let reserveMsg = viewModel.reserveMessage {
+                HStack(spacing: 12) {
+                    Image(systemName: reserveMsg.contains("失败") ? "exclamationmark.triangle.fill" : "bell.badge.fill")
+                        .font(.system(size: 24))
+                        .foregroundColor(reserveMsg.contains("失败") ? TVColors.orange : TVColors.green)
+                    Text(reserveMsg)
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundColor(TVColors.white)
+                }
+                .padding(.horizontal, 28)
+                .padding(.vertical, 18)
+                .background(
+                    Capsule()
+                        .fill(TVColors.detailCardBg.opacity(0.95))
+                        .shadow(color: TVColors.black.opacity(0.5), radius: 10, y: 5)
+                )
+                .padding(.bottom, 60)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .onAppear {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                        withAnimation(.easeOut) {
+                            viewModel.reserveMessage = nil
+                        }
+                    }
+                }
             }
         }
-        .fullScreenCover(isPresented: $showingAnchorDetail) {
-            if let anchor = currentAnchor {
-                AnchorDetailView(anchor: anchor, relatedDrama: currentDrama)
-            }
+        .background {
+            TVColors.clear
+                .fullScreenCover(isPresented: $viewModel.needsLoginForReserve, onDismiss: {
+                    if accountLibrary.loggedIn {
+                        Task { try? await accountLibrary.loadSocial(currentDrama) }
+                    }
+                }) {
+                    TVLoginOptionsView()
+                }
+        }
+        .background {
+            TVColors.clear
+                .fullScreenCover(isPresented: $showingAnchorDetail) {
+                    if let anchor = currentAnchor {
+                        AnchorDetailView(anchor: anchor, relatedDrama: currentDrama)
+                    }
+                }
         }
         .onExitCommand {
             guard playingEpisodeIndex == nil, Date().timeIntervalSince(playerDismissedAt) > 0.5 else { return }
@@ -410,6 +502,7 @@ public struct DramaDetailView: View {
         let identifier: String
         switch target {
         case .play: identifier = "detail_play"
+        case .reserve: identifier = "detail_reserve"
         case .favorite: identifier = "detail_favorite"
         case .anchor: identifier = "detail_anchor"
         case .followState: identifier = "detail_follow_state"
@@ -422,4 +515,17 @@ public struct DramaDetailView: View {
         proxy.scrollTo(identifier, anchor: .center)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { focusedTarget = target }
     }
+}
+
+#Preview {
+    DramaDetailView(
+        drama: Drama(
+            id: "drama_1",
+            title: "都市之逆天神豪",
+            cover: "",
+            episodes: 80,
+            tags: ["神豪", "爽文", "都市"]
+        )
+    )
+    .background(TVColors.background)
 }

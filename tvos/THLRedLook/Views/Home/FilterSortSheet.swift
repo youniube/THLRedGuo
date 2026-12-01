@@ -13,7 +13,7 @@ public struct FilterSortSheet: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text("排序方式")
                     .font(.headline)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(TVColors.secondary)
 
                 HStack(spacing: 16) {
                     ForEach(CatalogSort.allCases) { sort in
@@ -28,11 +28,12 @@ public struct FilterSortSheet: View {
                     }
                 }
             }
+            .focusSection()
 
             VStack(alignment: .leading, spacing: 14) {
                 Text("连载状态")
                     .font(.headline)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(TVColors.secondary)
 
                 HStack(spacing: 16) {
                     ForEach(CatalogReleaseFilter.allCases) { filter in
@@ -47,15 +48,27 @@ public struct FilterSortSheet: View {
                     }
                 }
             }
+            .focusSection()
 
             Spacer()
 
             TVButton(title: "完成", isProminent: true) {
                 isPresented = false
             }
+            .focusSection()
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black.opacity(0.85))
+        .background(TVColors.black.opacity(0.85))
+        .onExitCommand {
+            isPresented = false
+        }
     }
+}
+
+#Preview {
+    FilterSortSheet(
+        viewModel: HomeViewModel(),
+        isPresented: .constant(true)
+    )
 }

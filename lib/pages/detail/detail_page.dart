@@ -1,5 +1,7 @@
 import '../../views/account/hongguo_social_dialog.dart';
+import '../../core/account/hongguo_account_session.dart';
 import '../../core/account/hongguo_account_social.dart';
+import '../account/login_page.dart';
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -22,6 +24,10 @@ import 'package:THLRedLook/pages/sources/sources_page.dart';
 import 'package:THLRedLook/views/browser/episode_browser.dart';
 import 'package:THLRedLook/core/store/follow_state.dart';
 import 'package:THLRedLook/core/series/hongguo_series.dart';
+import 'package:THLRedLook/utils/privacy/privacy_vault_controller.dart';
+import 'package:THLRedLook/views/privacy/vault_password_setup_dialog.dart';
+import 'package:THLRedLook/utils/theme/app_gradients.dart';
+import 'package:THLRedLook/utils/theme/app_shadows.dart';
 
 class DetailScreen extends StatefulWidget {
   const DetailScreen({
@@ -66,7 +72,36 @@ class _DetailScreenState extends State<DetailScreen> {
   bool _didEnsureCurrentSeasonVisible = false;
   bool _initialActionHandled = false;
   late final int _profileEpoch;
+  late final PrivacyVaultController _vaultController = PrivacyVaultController(
+    widget.store.preferences,
+  );
   List<HongguoSeriesEntry>? _seriesEntries;
+  bool _reserving = false;
+  Future<void> _togglePrivacyVault(Drama drama) async {
+    if (_vaultController.isInVault(drama.id)) {
+      await _vaultController.removeFromVault(drama.id);
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('已将《${drama.title}》移出隐私短剧库')));
+      }
+      return;
+    }
+    if (!_vaultController.hasPassword) {
+      final ok = await VaultPasswordSetupDialog.show(
+        context,
+        controller: _vaultController,
+      );
+      if (!ok || !mounted) return;
+    }
+    await _vaultController.addToVault(drama);
+    if (mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('已将《${drama.title}》加入隐私短剧库')));
+    }
+  }
+
   Widget? get _sourceDiagnostics => widget.repository.supportsSourceManagement
       ? SourceDiagnosticsButton(
           repository: widget.repository,
@@ -80,6 +115,8 @@ class _DetailScreenState extends State<DetailScreen> {
     super.initState();
     _profileEpoch = widget.store.profileEpoch;
     widget.store.addListener(_onStoreChanged);
+    _vaultController.addListener(_onStoreChanged);
+    HongguoAccountSocial.shared.addListener(_onStoreChanged);
     _seriesEntries = widget.initialSeriesEntries;
     if (HongguoAccountSocial.shared.active) {
       unawaited(
@@ -110,6 +147,9 @@ class _DetailScreenState extends State<DetailScreen> {
     _detailScroll.dispose();
     _seriesScroll.dispose();
     widget.store.removeListener(_onStoreChanged);
+    _vaultController.removeListener(_onStoreChanged);
+    _vaultController.dispose();
+    HongguoAccountSocial.shared.removeListener(_onStoreChanged);
     _generation++;
     super.dispose();
   }
@@ -150,7 +190,7 @@ class _DetailScreenState extends State<DetailScreen> {
           .merge(detail.drama);
       final finalEpisodes = detail.episodes.isNotEmpty
           ? detail.episodes
-          : (merged.episodes > 0
+          : (merged.releaseStatus != 'upcoming' && merged.episodes > 0
                 ? List.generate(
                     merged.episodes,
                     (index) => Episode({
@@ -175,6 +215,11 @@ class _DetailScreenState extends State<DetailScreen> {
             episodePageSize;
       });
       widget.repository.catalogUpdates.publish(merged, retryCover: true);
+      if (HongguoAccountSocial.shared.active && merged.source == 'hongguo') {
+        unawaited(
+          HongguoAccountSocial.shared.load(merged).catchError((Object _) {}),
+        );
+      }
       unawaited(_supplement(merged, generation));
       unawaited(_discoverSeasons(merged, generation));
       await saveUserChange(context, () => widget.store.refreshDrama(merged));
@@ -249,6 +294,66 @@ class _DetailScreenState extends State<DetailScreen> {
         });
       }
     } catch (_) {}
+  }
+
+  bool _isUpcoming(Drama drama, List<Episode> episodes) =>
+      episodes.isEmpty &&
+      (drama.releaseStatus == 'upcoming' || drama.onlineDate.isNotEmpty);
+
+  Future<void> _toggleReserve(Drama drama) async {
+    if (_reserving) return;
+    if (!HongguoAccountSession.shared.loggedIn) {
+      final goLogin = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('需要登录红果账号'),
+          content: const Text('登录后即可预约新剧，并同步至「我的预约」列表。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('去登录'),
+            ),
+          ],
+        ),
+      );
+      if (goLogin != true || !mounted) return;
+      await Navigator.of(context).push<bool>(
+        MaterialPageRoute(builder: (_) => const HongguoLoginScreen()),
+      );
+      if (!mounted || !HongguoAccountSession.shared.loggedIn) return;
+      try {
+        await HongguoAccountSocial.shared.load(drama);
+      } catch (_) {}
+      if (!mounted) return;
+      if (HongguoAccountSocial.shared.isSubscribed(drama)) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('该剧已在您的预约列表中')));
+        return;
+      }
+    }
+    final nextSubscribed = !HongguoAccountSocial.shared.isSubscribed(drama);
+    setState(() => _reserving = true);
+    try {
+      await HongguoAccountSocial.shared.subscribe(drama, nextSubscribed);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(nextSubscribed ? '预约成功，可在个人中心「我的预约」查看' : '已取消预约'),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('${nextSubscribed ? '预约' : '取消预约'}失败：$error')),
+      );
+    } finally {
+      if (mounted) setState(() => _reserving = false);
+    }
   }
 
   Future<void> _download() async {
@@ -417,20 +522,69 @@ class _DetailScreenState extends State<DetailScreen> {
             releaseStatus: drama.releaseStatus,
           )
         : drama;
-    final currentEntries =
-        (_seriesEntries != null && _seriesEntries!.isNotEmpty)
-        ? _seriesEntries
-        : hongguoSeriesEntries(anchor, widget.store.seriesDramasFor(anchor));
-    await Navigator.of(context).pushReplacement(
-      MaterialPageRoute<void>(
-        builder: (_) => DetailScreen(
-          drama: safeDrama,
-          repository: widget.repository,
-          store: widget.store,
-          initialSeriesEntries: currentEntries,
-        ),
-      ),
-    );
+    // 原地无缝切换季：不触发路由跳转，直接在当前页面刷新短剧数据
+    final generation = ++_generation;
+    setState(() {
+      _detail = DramaDetail(safeDrama, const <Episode>[]);
+      _loading = true;
+      _error = null;
+      _expandedDescription = false;
+    });
+
+    try {
+      final detail = await widget.repository.detail(safeDrama);
+      await widget.store.prepareAccountDrama(detail.drama);
+      if (!mounted ||
+          generation != _generation ||
+          _profileEpoch != widget.store.profileEpoch) {
+        return;
+      }
+      final merged = widget.repository.catalogUpdates
+          .current(safeDrama)
+          .merge(detail.drama);
+      final finalEpisodes = detail.episodes.isNotEmpty
+          ? detail.episodes
+          : (merged.releaseStatus != 'upcoming' && merged.episodes > 0
+                ? List.generate(
+                    merged.episodes,
+                    (index) => Episode({
+                      'id': '${merged.cleanSourceId}_${index + 1}',
+                      'title': '第 ${index + 1} 集',
+                      'currentEpisode': index + 1,
+                    }, index + 1),
+                  )
+                : <Episode>[]);
+
+      setState(() {
+        _detail = DramaDetail(merged, finalEpisodes, warning: detail.warning);
+        _seriesEntries = hongguoSeriesEntries(merged, [
+          ...?_seriesEntries?.map((entry) => entry.drama),
+          ...widget.store.seriesDramasFor(merged),
+        ], lockedEntries: _seriesEntries);
+        _loading = false;
+        _episodePage =
+            resumeEpisodeIndex(
+              finalEpisodes,
+              widget.store.watched(merged.id),
+            ) ~/
+            episodePageSize;
+      });
+      widget.repository.catalogUpdates.publish(merged, retryCover: true);
+      if (HongguoAccountSocial.shared.active && merged.source == 'hongguo') {
+        unawaited(
+          HongguoAccountSocial.shared.load(merged).catchError((Object _) {}),
+        );
+      }
+      unawaited(_supplement(merged, generation));
+      unawaited(_discoverSeasons(merged, generation));
+      await saveUserChange(context, () => widget.store.refreshDrama(merged));
+    } catch (error) {
+      if (!mounted || generation != _generation) return;
+      setState(() {
+        _error = error.toString();
+        _loading = false;
+      });
+    }
   }
 
   @override
@@ -461,23 +615,20 @@ class _DetailScreenState extends State<DetailScreen> {
       child: Scaffold(
         extendBodyBehindAppBar: true,
         appBar: AppBar(
-          backgroundColor: Colors.transparent,
-          surfaceTintColor: Colors.transparent,
+          backgroundColor: AppColors.transparent,
+          surfaceTintColor: AppColors.transparent,
           elevation: 0,
           toolbarHeight: television ? 64 : null,
           systemOverlayStyle: SystemUiOverlayStyle.light,
-          foregroundColor: Colors.white,
-          iconTheme: const IconThemeData(color: Colors.white),
+          foregroundColor: AppColors.white,
+          iconTheme: const IconThemeData(color: AppColors.white),
           leading: Navigator.of(context).canPop()
               ? Center(
                   child: DecoratedBox(
                     decoration: BoxDecoration(
-                      color: const Color(0x66000000),
+                      color: AppColors.black40,
                       borderRadius: BorderRadius.circular(20),
-                      border: Border.all(
-                        color: const Color(0x33FFFFFF),
-                        width: 0.8,
-                      ),
+                      border: Border.all(color: AppColors.white20, width: 0.8),
                     ),
                     child: IconButton(
                       tooltip: '返回',
@@ -488,7 +639,7 @@ class _DetailScreenState extends State<DetailScreen> {
                       padding: EdgeInsets.zero,
                       icon: const Icon(
                         Icons.arrow_back_ios_new_rounded,
-                        color: Colors.white,
+                        color: AppColors.white,
                         size: 18,
                       ),
                       onPressed: () => Navigator.of(context).maybePop(),
@@ -501,10 +652,10 @@ class _DetailScreenState extends State<DetailScreen> {
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(
               fontWeight: FontWeight.w700,
-              color: Colors.white,
+              color: AppColors.white,
               shadows: [
                 Shadow(
-                  color: Color(0xD9000000),
+                  color: AppColors.black85,
                   blurRadius: 6,
                   offset: Offset(0, 1),
                 ),
@@ -513,16 +664,46 @@ class _DetailScreenState extends State<DetailScreen> {
           ),
           actions: [
             Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: Center(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: AppColors.black40,
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: AppColors.white20, width: 0.8),
+                  ),
+                  child: SizedBox(
+                    width: 40,
+                    height: 40,
+                    child: IconButton(
+                      key: const ValueKey('detail-privacy-vault-toggle'),
+                      tooltip: _vaultController.isInVault(drama.id)
+                          ? '移出隐私短剧库'
+                          : '加入隐私短剧库',
+                      padding: EdgeInsets.zero,
+                      icon: Icon(
+                        _vaultController.isInVault(drama.id)
+                            ? Icons.shield_rounded
+                            : Icons.shield_outlined,
+                        color: _vaultController.isInVault(drama.id)
+                            ? AppColors.hongguoRed
+                            : AppColors.white,
+                        size: 20,
+                      ),
+                      onPressed: () => unawaited(_togglePrivacyVault(drama)),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Padding(
               padding: const EdgeInsets.only(right: 12),
               child: Center(
                 child: DecoratedBox(
                   decoration: BoxDecoration(
-                    color: const Color(0x66000000),
+                    color: AppColors.black40,
                     borderRadius: BorderRadius.circular(20),
-                    border: Border.all(
-                      color: const Color(0x33FFFFFF),
-                      width: 0.8,
-                    ),
+                    border: Border.all(color: AppColors.white20, width: 0.8),
                   ),
                   child: SizedBox(
                     width: 40,
@@ -610,7 +791,7 @@ class _DetailScreenState extends State<DetailScreen> {
                                             _loading ||
                                                 _error != null ||
                                                 episodes.isEmpty
-                                            ? _episodeStatus()
+                                            ? _episodeStatus(drama, episodes)
                                             : EpisodeBrowser(
                                                 key: const ValueKey(
                                                   'episode-browser',
@@ -653,7 +834,7 @@ class _DetailScreenState extends State<DetailScreen> {
                                 (!_loading && episodes.isEmpty))
                               SliverFillRemaining(
                                 hasScrollBody: false,
-                                child: _episodeStatus(),
+                                child: _episodeStatus(drama, episodes),
                               )
                             else if (_loading && episodes.isEmpty)
                               SliverToBoxAdapter(
@@ -743,7 +924,7 @@ class _DetailScreenState extends State<DetailScreen> {
             border: Border(
               top: BorderSide(
                 color: Theme.of(context).brightness == Brightness.dark
-                    ? const Color(0x26FFFFFF)
+                    ? AppColors.white15
                     : Theme.of(
                         context,
                       ).colorScheme.outlineVariant.withValues(alpha: 0.5),
@@ -752,7 +933,7 @@ class _DetailScreenState extends State<DetailScreen> {
             ),
             boxShadow: const [
               BoxShadow(
-                color: Color(0x33000000),
+                color: AppColors.black20,
                 blurRadius: 16,
                 offset: Offset(0, -4),
               ),
@@ -766,86 +947,166 @@ class _DetailScreenState extends State<DetailScreen> {
                 constraints: const BoxConstraints(maxWidth: 1000),
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-                  child: Row(
-                    children: [
-                      if (widget.repository.supportsDownloads &&
-                          widget.store.canDownload) ...[
-                        IconButton.filledTonal(
-                          tooltip: '下载选集',
-                          onPressed: allowed && !_loading && episodes.isNotEmpty
-                              ? _download
-                              : null,
-                          style: IconButton.styleFrom(
-                            minimumSize: const Size(52, 52),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(16),
-                            ),
-                          ),
-                          icon: const Icon(Icons.download_rounded),
-                        ),
-                        const SizedBox(width: 12),
-                      ],
-                      Expanded(
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 240),
-                          curve: Curves.easeOutCubic,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(28),
-                            boxShadow:
-                                allowed && !_loading && episodes.isNotEmpty
-                                ? AppShadows.primaryGlow
-                                : null,
-                          ),
-                          child: FilledButton.icon(
-                            key: const ValueKey('start-play'),
-                            autofocus: television,
-                            style: FilledButton.styleFrom(
-                              backgroundColor: AppColors.hongguoRed,
-                              foregroundColor: AppColors.white,
-                              disabledBackgroundColor: AppColors.hongguoRed
-                                  .withValues(alpha: 0.65),
-                              disabledForegroundColor: AppColors.whiteWithAlpha(
-                                0.85,
-                              ),
-                              shape: const StadiumBorder(),
-                              minimumSize: const Size(0, 52),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 18,
-                                vertical: 12,
-                              ),
-                            ),
-                            onPressed: !allowed || _loading || episodes.isEmpty
-                                ? null
-                                : () => _play(resumeIndex, resume: true),
-                            icon: const Icon(
-                              Icons.play_arrow_rounded,
-                              size: 28,
-                            ),
-                            label: AnimatedSwitcher(
-                              duration: const Duration(milliseconds: 200),
-                              child: Text(
-                                _loading
-                                    ? (watched != null
-                                          ? '继续播放 · 第 ${watched.episode} 集'
-                                          : '立即播放')
-                                    : (watched != null && episodes.isNotEmpty
-                                          ? '继续播放 · 第 ${episodes[resumeIndex].number} 集'
-                                          : '立即播放'),
-                                key: ValueKey(
-                                  'play-label-${_loading ? "loading" : "ready"}-${watched?.episode}',
+                  child: Builder(
+                    builder: (context) {
+                      final upcoming =
+                          !_loading &&
+                          _error == null &&
+                          _isUpcoming(drama, episodes);
+                      final subscribed = HongguoAccountSocial.shared
+                          .isSubscribed(drama);
+                      if (upcoming) {
+                        return Row(
+                          children: [
+                            Expanded(
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 240),
+                                curve: Curves.easeOutCubic,
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(28),
+                                  boxShadow: !subscribed
+                                      ? AppShadows.primaryGlow
+                                      : null,
                                 ),
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.bold,
-                                  letterSpacing: 0.5,
+                                child: FilledButton.icon(
+                                  key: const ValueKey('reserve-drama-button'),
+                                  autofocus: television,
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: subscribed
+                                        ? Theme.of(
+                                            context,
+                                          ).colorScheme.surfaceContainerHighest
+                                        : AppColors.hongguoRed,
+                                    foregroundColor: subscribed
+                                        ? Theme.of(
+                                            context,
+                                          ).colorScheme.onSurface
+                                        : AppColors.white,
+                                    shape: const StadiumBorder(),
+                                    minimumSize: const Size(0, 52),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 18,
+                                      vertical: 12,
+                                    ),
+                                  ),
+                                  onPressed: (!allowed || _reserving)
+                                      ? null
+                                      : () => _toggleReserve(drama),
+                                  icon: _reserving
+                                      ? const SizedBox(
+                                          width: 20,
+                                          height: 20,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2.2,
+                                          ),
+                                        )
+                                      : Icon(
+                                          subscribed
+                                              ? Icons
+                                                    .notifications_active_rounded
+                                              : Icons
+                                                    .notifications_none_rounded,
+                                          size: 24,
+                                        ),
+                                  label: Text(
+                                    subscribed ? '已预约（点击取消）' : '立即预约',
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.bold,
+                                      letterSpacing: 0.5,
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
+                          ],
+                        );
+                      }
+                      return Row(
+                        children: [
+                          if (widget.repository.supportsDownloads &&
+                              widget.store.canDownload) ...[
+                            IconButton.filledTonal(
+                              tooltip: '下载选集',
+                              onPressed:
+                                  allowed && !_loading && episodes.isNotEmpty
+                                  ? _download
+                                  : null,
+                              style: IconButton.styleFrom(
+                                minimumSize: const Size(52, 52),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                ),
+                              ),
+                              icon: const Icon(Icons.download_rounded),
+                            ),
+                            const SizedBox(width: 12),
+                          ],
+                          Expanded(
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 240),
+                              curve: Curves.easeOutCubic,
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(28),
+                                boxShadow:
+                                    allowed && !_loading && episodes.isNotEmpty
+                                    ? AppShadows.primaryGlow
+                                    : null,
+                              ),
+                              child: FilledButton.icon(
+                                key: const ValueKey('start-play'),
+                                autofocus: television,
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: AppColors.hongguoRed,
+                                  foregroundColor: AppColors.white,
+                                  disabledBackgroundColor: AppColors.hongguoRed
+                                      .withValues(alpha: 0.65),
+                                  disabledForegroundColor:
+                                      AppColors.whiteWithAlpha(0.85),
+                                  shape: const StadiumBorder(),
+                                  minimumSize: const Size(0, 52),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 18,
+                                    vertical: 12,
+                                  ),
+                                ),
+                                onPressed:
+                                    !allowed || _loading || episodes.isEmpty
+                                    ? null
+                                    : () => _play(resumeIndex, resume: true),
+                                icon: const Icon(
+                                  Icons.play_arrow_rounded,
+                                  size: 28,
+                                ),
+                                label: AnimatedSwitcher(
+                                  duration: const Duration(milliseconds: 200),
+                                  child: Text(
+                                    _loading
+                                        ? (watched != null
+                                              ? '继续播放 · 第 ${watched.episode} 集'
+                                              : '立即播放')
+                                        : (watched != null &&
+                                                  episodes.isNotEmpty
+                                              ? '继续播放 · 第 ${episodes[resumeIndex].number} 集'
+                                              : '立即播放'),
+                                    key: ValueKey(
+                                      'play-label-${_loading ? "loading" : "ready"}-${watched?.episode}',
+                                    ),
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.bold,
+                                      letterSpacing: 0.5,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
                           ),
-                        ),
-                      ),
-                    ],
+                        ],
+                      );
+                    },
                   ),
                 ),
               ),
@@ -905,7 +1166,7 @@ class _DetailScreenState extends State<DetailScreen> {
     );
   }
 
-  Widget _episodeStatus() {
+  Widget _episodeStatus(Drama drama, List<Episode> episodes) {
     if (_loading) {
       return Center(
         child: Padding(
@@ -936,6 +1197,103 @@ class _DetailScreenState extends State<DetailScreen> {
                 ),
               ),
             ],
+          ),
+        ),
+      );
+    }
+    if (_error == null && _isUpcoming(drama, episodes)) {
+      final colors = Theme.of(context).colorScheme;
+      final isDark = Theme.of(context).brightness == Brightness.dark;
+      final subscribed = HongguoAccountSocial.shared.isSubscribed(drama);
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+          child: Container(
+            key: const ValueKey('upcoming-status-card'),
+            width: double.infinity,
+            constraints: const BoxConstraints(maxWidth: 480),
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: isDark
+                  ? AppColors.darkSurfaceElevated
+                  : colors.surfaceContainer,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: AppColors.hongguoRedWithAlpha(isDark ? 0.35 : 0.25),
+                width: 1,
+              ),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  subscribed
+                      ? Icons.notifications_active_rounded
+                      : Icons.event_available_rounded,
+                  size: 40,
+                  color: AppColors.hongguoRed,
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  '待上线 · 敬请期待',
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                if (drama.onlineDate.isNotEmpty || drama.heat.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 6,
+                    alignment: WrapAlignment.center,
+                    children: [
+                      if (drama.onlineDate.isNotEmpty)
+                        Chip(
+                          avatar: const Icon(Icons.schedule_rounded, size: 16),
+                          label: Text('预计上线：${drama.onlineDate}'),
+                        ),
+                      if (drama.heat.isNotEmpty)
+                        Chip(
+                          avatar: const Icon(
+                            Icons.local_fire_department_rounded,
+                            size: 16,
+                          ),
+                          label: Text('预约热度：${drama.heat}'),
+                        ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 10),
+                Text(
+                  '当前剧集尚未正式上线，暂无可播放正片。\n立即预约后可在「我的 -> 我的预约」随时查看上线动态。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.5,
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                FilledButton.icon(
+                  onPressed: _reserving ? null : () => _toggleReserve(drama),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: subscribed
+                        ? colors.surfaceContainerHighest
+                        : AppColors.hongguoRed,
+                    foregroundColor: subscribed
+                        ? colors.onSurface
+                        : AppColors.white,
+                  ),
+                  icon: Icon(
+                    subscribed
+                        ? Icons.notifications_active_rounded
+                        : Icons.notifications_none_rounded,
+                    size: 20,
+                  ),
+                  label: Text(subscribed ? '已预约（点击取消）' : '立即预约'),
+                ),
+              ],
+            ),
           ),
         ),
       );
@@ -1416,11 +1774,24 @@ class _DetailScreenState extends State<DetailScreen> {
       _didEnsureCurrentSeasonVisible = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         final ctx = _currentSeasonKey.currentContext;
-        if (mounted && ctx != null) {
-          Scrollable.ensureVisible(
-            ctx,
-            alignment: 0.3,
+        if (!mounted || ctx == null || !_seriesScroll.hasClients) return;
+        final render = ctx.findRenderObject();
+        final scrollBox = _seriesScroll.position.context.storageContext
+            .findRenderObject();
+        if (render is! RenderBox ||
+            scrollBox is! RenderBox ||
+            !render.hasSize ||
+            !scrollBox.hasSize) {
+          return;
+        }
+        final dx = render.localToGlobal(Offset.zero, ancestor: scrollBox).dx;
+        final target = (_seriesScroll.offset + dx - scrollBox.size.width * 0.3)
+            .clamp(0.0, _seriesScroll.position.maxScrollExtent);
+        if ((target - _seriesScroll.offset).abs() > 1) {
+          _seriesScroll.animateTo(
+            target,
             duration: const Duration(milliseconds: 240),
+            curve: Curves.easeOut,
           );
         }
       });
@@ -1733,7 +2104,7 @@ class _DetailScreenState extends State<DetailScreen> {
     final statusColor = _followStatusColor(status);
 
     return Material(
-      color: Colors.transparent,
+      color: AppColors.transparent,
       child: InkWell(
         onTap: () async {
           Navigator.of(sheetContext).pop();
@@ -1826,7 +2197,7 @@ class _DetailScreenState extends State<DetailScreen> {
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: Colors.transparent,
+      backgroundColor: AppColors.transparent,
       builder: (sheetContext) {
         return SafeArea(
           top: false,
@@ -1991,7 +2362,7 @@ class _DetailScreenState extends State<DetailScreen> {
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             Material(
-              color: Colors.transparent,
+              color: AppColors.transparent,
               child: Tooltip(
                 message: widget.store.usesAccountLibrary(drama.id)
                     ? (isFollowed ? '取消追剧' : '加入追剧')

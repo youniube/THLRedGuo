@@ -191,6 +191,8 @@ class PlayerDialogHelper {
     required VideoEnhancementController? enhancementForUi,
     required DanmakuController danmakuController,
     required PlaybackPreloader preloader,
+    PlaybackDecoderMode decoderMode = PlaybackDecoderMode.hardware,
+    bool quietEpisodeAdvance = true,
   }) {
     return showDialog<TelevisionPlaybackSetting>(
       context: context,
@@ -215,6 +217,8 @@ class PlayerDialogHelper {
             preload: preload,
             preloadStatus: preloadStatus,
             enhancement: enhancementForUi,
+            decoderMode: decoderMode,
+            quietEpisodeAdvance: quietEpisodeAdvance,
             onCompareEnhancement: () {
               unawaited(enhancement.toggleCompare());
               Navigator.pop(menuContext);

@@ -1,10 +1,14 @@
 import 'dart:async';
-import '../../core/account/hongguo_account_session.dart';
 import 'dart:io';
+import 'dart:ui' as ui;
 
-import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+
+import '../../core/account/hongguo_account_session.dart';
+import 'player_pip_coordinator.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:window_manager/window_manager.dart';
@@ -46,6 +50,7 @@ import 'package:THLRedLook/pages/lan/lan_page.dart';
 import 'package:THLRedLook/core/enhancement/video_enhancement.dart';
 import 'package:THLRedLook/utils/media/video_output_size.dart';
 import 'package:THLRedLook/views/player/player_mobile_panel_view.dart';
+import 'package:THLRedLook/core/player/background_audio_service.dart';
 import 'package:THLRedLook/views/player/player_desktop_panel_view.dart';
 import 'package:THLRedLook/views/player/player_viewport_view.dart';
 import 'package:THLRedLook/views/player/player_quality_sheet_view.dart';
@@ -59,6 +64,11 @@ import 'package:THLRedLook/core/player/playback_lease.dart';
 import 'package:THLRedLook/core/player/playback_surface.dart';
 import 'package:THLRedLook/core/feed/feed_playback_policy.dart';
 import 'package:THLRedLook/views/feed/feed_player_overlay.dart';
+import 'package:THLRedLook/core/cast/haw_cast_models.dart';
+import 'package:THLRedLook/core/cast/haw_cast_player_helper.dart';
+import 'package:THLRedLook/core/cast/haw_cast_service.dart';
+import 'package:THLRedLook/views/player/haw_cast_overlay.dart';
+import 'package:THLRedLook/views/player/haw_cast_sheet.dart';
 
 class PlayerScreen extends StatefulWidget {
   const PlayerScreen({
@@ -77,6 +87,7 @@ class PlayerScreen extends StatefulWidget {
     this.initialSeriesEntries,
     this.onSeasonChanged,
     this.feed = false,
+    this.initialFullscreen = false,
     this.playbackQueue,
     this.onBackgroundWorkAllowed,
     this.playbackSurface,
@@ -98,6 +109,7 @@ class PlayerScreen extends StatefulWidget {
   final List<HongguoSeriesEntry>? initialSeriesEntries;
   final ValueChanged<DramaDetail>? onSeasonChanged;
   final bool feed;
+  final bool initialFullscreen;
   final PlaybackLeaseQueue? playbackQueue;
   final ValueChanged<bool>? onBackgroundWorkAllowed;
   final PlaybackSurface? playbackSurface;
@@ -115,7 +127,7 @@ class PlayerScreen extends StatefulWidget {
 }
 
 class PlayerScreenState extends State<PlayerScreen>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, WindowListener {
   late DramaDetail _detail;
   DramaDetail get currentDetail => _detail;
   late final Player _player;
@@ -147,7 +159,6 @@ class PlayerScreenState extends State<PlayerScreen>
   Timer? _saveTimer;
   Timer? _healthTimer;
   Timer? _errorTimer;
-  Timer? _pictureInPictureExitTimer;
   Timer? _diagnosticsTimer;
   Timer? _volumeSaveTimer;
   Future<void> _operations = Future<void>.value();
@@ -163,7 +174,11 @@ class PlayerScreenState extends State<PlayerScreen>
   bool _forceOnline = false;
   bool _localFailure = false;
   bool _fullscreen = false;
+  bool _desktopFullscreen = false;
+  bool? _preDesktopWindowFullscreen;
+  bool _enteredDesktopFullscreenFromPlayer = false;
   bool _automaticFullscreenSuppressed = false;
+  bool _listeningMode = false;
   bool _panelOpen = false;
   bool _autoAdvance = true;
   bool? _systemFullscreen;
@@ -178,19 +193,26 @@ class PlayerScreenState extends State<PlayerScreen>
   bool _pendingError = false;
   bool _requireRecovery = false;
   bool _encryptedVideoOutputFailed = false;
-  bool _pictureInPictureSupported = false;
-  bool _pictureInPictureActive = false;
-  bool _pictureInPictureRequested = false;
-  bool _pictureInPictureHandlerInstalled = false;
-  bool _lastNativePipAutoEnter = false;
-  int _lastNativePipWidth = 0;
-  int _lastNativePipHeight = 0;
-  int? _pipOriginalIndex;
+  late final PlayerPipCoordinator _pipCoordinator;
+  bool get _pictureInPictureActive => _pipCoordinator.active;
+  bool get _pictureInPictureRequested => _pipCoordinator.requested;
+  bool get _pictureInPictureVisible => _pipCoordinator.isVisible;
+  bool get _canUsePictureInPicture => !_television && _pipCoordinator.canUse;
   AppLifecycleState _lifecycleState = AppLifecycleState.resumed;
   String _loadingMessage = '正在准备播放';
   String? _error;
   String? _saveWarning;
+  Timer? _saveWarningTimer;
+  bool _saveWarningDismissed = false;
   PlaybackPlan? _plan;
+  final GlobalKey _videoCaptureKey = GlobalKey();
+  ui.Image? _transitionSnapshot;
+  bool _transitionSnapshotVisible = false;
+  int _transitionDirection = 1;
+  bool _switchingEpisode = false;
+  bool _switchingSlowHint = false;
+  Timer? _switchingHintTimer;
+  Timer? _snapshotFadeTimer;
   double _speed = 1;
   double? _videoAspectRatio;
   double get _aspectRatio => _videoAspectRatio ?? 1;
@@ -208,20 +230,12 @@ class PlayerScreenState extends State<PlayerScreen>
       widget.feedPlayback!.mode != FeedPlaybackMode.full;
   bool _television = false;
   AppOrientationController? _orientationController;
-  bool get _pictureInPictureVisible =>
-      _pictureInPictureActive ||
-      (defaultTargetPlatform == TargetPlatform.android &&
-          _pictureInPictureRequested);
-  bool get _canUsePictureInPicture =>
-      !_television &&
-      widget.store.playbackPreferences.pictureInPicture &&
-      (defaultTargetPlatform == TargetPlatform.android ||
-          defaultTargetPlatform == TargetPlatform.iOS) &&
-      _pictureInPictureSupported;
   bool get _mobile =>
       !_television &&
       (defaultTargetPlatform == TargetPlatform.android ||
           defaultTargetPlatform == TargetPlatform.iOS);
+  bool get _isDesktopWindowHost =>
+      !kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
   VideoEnhancementController? get _enhancementForUi =>
       _enhancement.supported ? _enhancement : null;
   bool get _supportsDanmaku => _plan?.offline != true;
@@ -241,6 +255,8 @@ class PlayerScreenState extends State<PlayerScreen>
     enhancement: _enhancement.preferences,
     volume: widget.store.playbackPreferences.volume,
     fillStyle: widget.store.playbackPreferences.fillStyle,
+    backgroundAudio: widget.store.playbackPreferences.backgroundAudio,
+    episodeTransition: widget.store.playbackPreferences.episodeTransition,
   );
   int get _actualQuality {
     if (_plan == null) return 0;
@@ -276,16 +292,26 @@ class PlayerScreenState extends State<PlayerScreen>
             ? 'MPV'
             : systemPlaybackEngineLabel
       : 'MPV';
-  double get _currentPosition =>
-      _openedIndex == _index && _player.state.position.inMilliseconds > 0
-      ? _player.state.position.inMilliseconds / 1000
-      : _resumePosition;
+  bool get _castingActive => !widget.feed && HawCastService.instance.isCasting;
+  double get _currentPosition {
+    if (_castingActive &&
+        HawCastService.instance.activeEpisodeIndex == _index &&
+        HawCastService.instance.status.position > 0) {
+      return HawCastService.instance.status.position;
+    }
+    return _openedIndex == _index && _player.state.position.inMilliseconds > 0
+        ? _player.state.position.inMilliseconds / 1000
+        : _resumePosition;
+  }
 
   @override
   void initState() {
     super.initState();
     _feedObscured = widget.feedPlayback != null;
     _detail = widget.detail;
+    if (widget.initialFullscreen && !widget.feed) {
+      _fullscreen = true;
+    }
     if (HongguoAccountSocial.shared.active) {
       unawaited(
         HongguoAccountSocial.shared
@@ -295,6 +321,25 @@ class PlayerScreenState extends State<PlayerScreen>
     }
     _playbackLease = widget.playbackQueue?.acquire();
     WidgetsBinding.instance.addObserver(this);
+    if (_isDesktopWindowHost && !widget.feed) {
+      windowManager.addListener(this);
+      unawaited(
+        windowManager
+            .isFullScreen()
+            .then((full) {
+              if (mounted && !_closed && full != _desktopFullscreen) {
+                setState(() {
+                  _desktopFullscreen = full;
+                  if (full) {
+                    _preDesktopWindowFullscreen ??= _fullscreen;
+                    _fullscreen = true;
+                  }
+                });
+              }
+            })
+            .catchError((Object _) {}),
+      );
+    }
     _index = widget.initialIndex;
     _profileEpoch = widget.handoff?.profileEpoch ?? widget.store.profileEpoch;
     final preferences = widget.store.playbackPreferences;
@@ -314,6 +359,13 @@ class PlayerScreenState extends State<PlayerScreen>
       external: ExternalDanmakuSession(widget.store),
     )..setEnabled(_danmakuEnabled);
     widget.store.addListener(_accessChanged);
+    if (!widget.feed) {
+      final castService = HawCastService.instance;
+      castService.addListener(_onCastServiceChanged);
+      castService.onExternalCastActivated = _handleExternalCastActivated;
+      castService.onExternalCastStopped = _handleExternalCastStopped;
+      castService.onExternalCastEnded = _handleExternalCastEnded;
+    }
     _playbackSurface = widget.playbackSurface ?? PlaybackSurface();
     _player = _playbackSurface.acquire(
       engine: _engine,
@@ -355,6 +407,44 @@ class PlayerScreenState extends State<PlayerScreen>
     _playerFocus.addListener(() {
       if (!_playerFocus.hasPrimaryFocus && !_closed) _interactions.cancel();
     });
+    _pipCoordinator = PlayerPipCoordinator(
+      getContext: () => context,
+      isMounted: () => mounted,
+      isClosed: () => _closed,
+      getDetail: () => _detail,
+      getCurrentIndex: () => _index,
+      setCurrentIndex: (idx) {
+        _index = idx;
+        _openedIndex = idx;
+        _menuRevision.value++;
+        unawaited(_saveProgress(flush: true));
+      },
+      getPlan: () => _plan,
+      getPlayer: () => _player,
+      getRequestedQuality: () => _requestedQuality,
+      getSpeed: () => _speed,
+      getAspectRatio: () => _aspectRatio,
+      getVideoPaneKey: () => _videoPaneKey,
+      isFeed: widget.feed,
+      isLocalOnly: widget.localOnly,
+      getPlayIntent: () => _playIntent,
+      getIsLoading: () => _loading,
+      getError: () => _error,
+      getOpenedIndex: () => _openedIndex,
+      getLifecycleState: () => _lifecycleState,
+      getStore: () => widget.store,
+      getEncryptedPlayback: () => _encryptedPlayback,
+      onStatusChanged: () {
+        if (mounted && !_closed) setState(() {});
+      },
+      onEpisodeAdvanced: (nextIndex) {},
+      onPlay: (idx, {position = 0.0}) => _play(idx, position: position),
+      onSeekTo: (target) => _seekTo(target),
+      onDismissOverlays: _dismissOverlaysForPictureInPicture,
+      onNotice: (msg) => _notice(msg),
+      onApplyLifecycleVisibility: ({pauseWhenHidden = true}) =>
+          _applyLifecycleVisibility(pauseWhenHidden: pauseWhenHidden),
+    );
     _configurePictureInPicture();
     _subscriptions.add(
       _player.stream.error.listen((error) {
@@ -368,6 +458,9 @@ class PlayerScreenState extends State<PlayerScreen>
           final videoOutputFailed = PlaybackRecovery.videoOutputFailed(error);
           if (Platform.isAndroid && videoOutputFailed) {
             _encryptedVideoOutputFailed = true;
+            if (_player is LunaExoPlayer) {
+              _player.setDecoderMode(PlaybackDecoderMode.compatible);
+            }
           }
           _queueRecovery(
             force:
@@ -401,10 +494,18 @@ class PlayerScreenState extends State<PlayerScreen>
               currentPosition < duration - const Duration(seconds: 2)) {
             _queueRecovery();
           } else if (_autoAdvance &&
-              _foreground &&
+              (_foreground || BackgroundAudioService.instance.isRunning) &&
               !_panelOpen &&
               _index + 1 < _detail.episodes.length) {
             _play(_index + 1, showControlsOnReady: false);
+          } else if (_autoAdvance &&
+              (_foreground || BackgroundAudioService.instance.isRunning) &&
+              !_panelOpen &&
+              _index + 1 >= _detail.episodes.length &&
+              _nextPlayableSeason != null) {
+            final nextSeason = _nextPlayableSeason!;
+            _notice('本季已完结，正在自动播放下一季：${nextSeason.drama.title}');
+            unawaited(_switchSeason(nextSeason.drama));
           } else {
             setState(() => _playIntent = false);
             _interactions.cancel();
@@ -423,6 +524,13 @@ class PlayerScreenState extends State<PlayerScreen>
         _syncPreload();
         _acknowledgeHandoff();
         _checkFeedPreview();
+      }),
+    );
+    _subscriptions.add(
+      _player.stream.playing.listen((playing) {
+        if (!_closed && BackgroundAudioService.instance.isRunning) {
+          unawaited(BackgroundAudioService.instance.update(isPlaying: playing));
+        }
       }),
     );
     for (final stream in [
@@ -472,6 +580,19 @@ class PlayerScreenState extends State<PlayerScreen>
         if (_handoffOwned && !_closed) await _stopForLan();
       };
     }
+    if (!widget.feed) {
+      BackgroundAudioService.instance.registerCallbacks(
+        onTogglePlayback: _togglePlayback,
+        onPrevious: () {
+          if (_index > 0) unawaited(_play(_index - 1));
+        },
+        onNext: () {
+          if (_index + 1 < _detail.episodes.length) {
+            unawaited(_play(_index + 1));
+          }
+        },
+      );
+    }
     if (_profileEpoch != widget.store.profileEpoch ||
         handoff?.cancelled == true) {
       handoff?.fail('接收用户已变更，推送已取消');
@@ -511,6 +632,21 @@ class PlayerScreenState extends State<PlayerScreen>
     );
   }
 
+  HongguoSeriesEntry? get _nextPlayableSeason {
+    final entries = _currentSeriesEntries;
+    if (entries.isEmpty) return null;
+    final currentIndex = entries.indexWhere(
+      (e) => e.drama.id == _detail.drama.id,
+    );
+    if (currentIndex < 0 || currentIndex + 1 >= entries.length) return null;
+    for (var i = currentIndex + 1; i < entries.length; i++) {
+      if (entries[i].playable && entries[i].drama.id != _detail.drama.id) {
+        return entries[i];
+      }
+    }
+    return null;
+  }
+
   Future<void> _discoverSeasons() async {
     try {
       final entries = await discoverSeriesSeasons(
@@ -524,7 +660,9 @@ class PlayerScreenState extends State<PlayerScreen>
           _seriesEntries = entries;
         });
       }
-    } catch (_) {}
+    } catch (e) {
+      DiaryService.warn('Series', '多季信息发现失败', e);
+    }
   }
 
   Future<void> _switchSeason(Drama seasonDrama) async {
@@ -696,172 +834,9 @@ class PlayerScreenState extends State<PlayerScreen>
     _syncNativePictureInPictureConfig();
   }
 
-  void _syncPictureInPictureSession() {
-    _pictureInPictureHandlerInstalled = true;
-    _pipOriginalIndex ??= _index;
-    PipManager.instance.registerPictureInPictureSession(
-      detail: _detail,
-      episodeIndex: _index,
-      positionMs: _player.state.position.inMilliseconds,
-      quality: _requestedQuality,
-      speed: _speed,
-      localOnly: widget.localOnly,
-      onEpisodeAdvanced: (nextIndex) {
-        if (mounted && !_closed) {
-          setState(() {
-            _index = nextIndex;
-            _openedIndex = nextIndex;
-          });
-          _menuRevision.value++;
-          unawaited(_saveProgress(flush: true));
-        }
-      },
-      onRestoreCurrentPlayer: (positionMs) {
-        if (mounted && !_closed) {
-          final advanced =
-              _pipOriginalIndex != null && _pipOriginalIndex != _index;
-          _pipOriginalIndex = null;
-          _setPictureInPictureStatus(active: false);
-          if (advanced) {
-            unawaited(
-              _play(
-                _index,
-                position: positionMs > 0 ? positionMs / 1000.0 : 0.0,
-              ),
-            );
-          } else {
-            if (positionMs > 0) {
-              unawaited(_seekTo(Duration(milliseconds: positionMs)));
-            }
-            if (_playIntent && !_loading && _error == null) {
-              unawaited(_player.play());
-            }
-          }
-        }
-      },
-      onPictureInPictureStatusChanged: (active, error, position) {
-        if (mounted && !_closed) {
-          if (active) {
-            _dismissOverlaysForPictureInPicture();
-          }
-          if (error != null && error.isNotEmpty) {
-            _notice('画中画提示: ${_localizePipError(error)}');
-          }
-          if (active) {
-            _pipOriginalIndex = _index;
-            if (Platform.isIOS && _player.state.playing) {
-              unawaited(_player.pause());
-            }
-          } else {
-            final advanced =
-                _pipOriginalIndex != null && _pipOriginalIndex != _index;
-            _pipOriginalIndex = null;
-            if (advanced) {
-              unawaited(
-                _play(
-                  _index,
-                  position: position != null && position > 0
-                      ? position / 1000.0
-                      : 0.0,
-                ),
-              );
-            } else {
-              if (position != null && position > 0) {
-                unawaited(_seekTo(Duration(milliseconds: position)));
-              }
-              if (_playIntent && !_loading && _error == null) {
-                unawaited(_player.play());
-              }
-            }
-          }
-          _setPictureInPictureStatus(
-            active: active,
-            requested: false,
-            delayHiddenPause: !active,
-          );
-          _syncNativePictureInPictureConfig();
-        }
-      },
-    );
-  }
+  void _syncPictureInPictureSession() => _pipCoordinator.syncSession();
 
-  void _configurePictureInPicture() {
-    if (widget.feed) return;
-    if (defaultTargetPlatform != TargetPlatform.android &&
-        defaultTargetPlatform != TargetPlatform.iOS) {
-      return;
-    }
-    _syncPictureInPictureSession();
-    unawaited(_refreshPictureInPictureStatus());
-  }
-
-  Future<void> _refreshPictureInPictureStatus() async {
-    if (defaultTargetPlatform != TargetPlatform.android &&
-        defaultTargetPlatform != TargetPlatform.iOS) {
-      return;
-    }
-    try {
-      final status = await AppDevice.channel.invokeMapMethod<String, dynamic>(
-        'pictureInPictureStatus',
-      );
-      if (!mounted || _closed) return;
-      _setPictureInPictureStatus(
-        supported: status?['supported'] == true,
-        active: status?['active'] == true,
-      );
-    } on PlatformException {
-      if (mounted && !_closed) {
-        _setPictureInPictureStatus(supported: false, active: false);
-      }
-    } on MissingPluginException {
-      if (mounted && !_closed) {
-        _setPictureInPictureStatus(supported: false, active: false);
-      }
-    }
-  }
-
-  void _setPictureInPictureStatus({
-    bool? supported,
-    bool? active,
-    bool? requested,
-    bool delayHiddenPause = false,
-  }) {
-    final nextSupported = supported ?? _pictureInPictureSupported;
-    final nextActive = active ?? _pictureInPictureActive;
-    final nextRequested =
-        requested ?? (nextActive ? false : _pictureInPictureRequested);
-    void assign() {
-      _pictureInPictureSupported = nextSupported;
-      _pictureInPictureActive = nextActive;
-      _pictureInPictureRequested = nextRequested;
-    }
-
-    if (mounted && !_closed) {
-      setState(assign);
-    } else {
-      assign();
-    }
-    _syncNativePictureInPictureConfig();
-    if (_pictureInPictureVisible ||
-        _lifecycleState == AppLifecycleState.resumed ||
-        _lifecycleState == AppLifecycleState.inactive) {
-      _pictureInPictureExitTimer?.cancel();
-      _applyLifecycleVisibility(pauseWhenHidden: false);
-      return;
-    }
-    _pictureInPictureExitTimer?.cancel();
-    _applyLifecycleVisibility(pauseWhenHidden: !delayHiddenPause);
-    if (delayHiddenPause) {
-      _pictureInPictureExitTimer = Timer(const Duration(milliseconds: 700), () {
-        if (!_closed &&
-            !_pictureInPictureVisible &&
-            _lifecycleState != AppLifecycleState.resumed &&
-            _lifecycleState != AppLifecycleState.inactive) {
-          _applyLifecycleVisibility();
-        }
-      });
-    }
-  }
+  void _configurePictureInPicture() => _pipCoordinator.configure();
 
   void _dismissOverlaysForPictureInPicture() {
     _interactions.cancel();
@@ -878,56 +853,8 @@ class PlayerScreenState extends State<PlayerScreen>
     }
   }
 
-  (int, int) _pictureInPictureAspectDimensions() {
-    final rawRatio = _aspectRatio.isFinite && _aspectRatio > 0
-        ? _aspectRatio
-        : 16 / 9;
-    final ratio = rawRatio.clamp(1 / 2.39, 2.39).toDouble();
-    final width = ratio >= 1 ? (1000 * ratio).round() : 1000;
-    final height = ratio >= 1 ? 1000 : (1000 / ratio).round();
-    return (width, height);
-  }
-
-  bool get _shouldAutoEnterPictureInPicture =>
-      defaultTargetPlatform == TargetPlatform.android &&
-      !widget.feed &&
-      !_closed &&
-      _canUsePictureInPicture &&
-      !_loading &&
-      _error == null &&
-      _openedIndex == _index &&
-      _playIntent;
-
-  void _syncNativePictureInPictureConfig({bool force = false}) {
-    if (defaultTargetPlatform != TargetPlatform.android || widget.feed) {
-      return;
-    }
-    final autoEnter = _shouldAutoEnterPictureInPicture;
-    final dimensions = _pictureInPictureAspectDimensions();
-    final width = dimensions.$1;
-    final height = dimensions.$2;
-    if (!force &&
-        autoEnter == _lastNativePipAutoEnter &&
-        width == _lastNativePipWidth &&
-        height == _lastNativePipHeight) {
-      return;
-    }
-    _lastNativePipAutoEnter = autoEnter;
-    _lastNativePipWidth = width;
-    _lastNativePipHeight = height;
-    final sourceRect = autoEnter ? _pictureInPictureSourceRect() : null;
-    final arguments = <String, dynamic>{
-      'autoEnter': autoEnter,
-      'width': width,
-      'height': height,
-      ...?sourceRect,
-    };
-    unawaited(
-      AppDevice.channel
-          .invokeMethod<dynamic>('updatePictureInPictureConfig', arguments)
-          .catchError((Object _) => null),
-    );
-  }
+  void _syncNativePictureInPictureConfig({bool force = false}) =>
+      _pipCoordinator.syncNativeConfig(force: force);
 
   void _applyLifecycleVisibility({bool pauseWhenHidden = true}) {
     if (_closed) return;
@@ -941,25 +868,57 @@ class PlayerScreenState extends State<PlayerScreen>
     _syncPreload();
     _health.reset();
     if (!visible) _interactions.cancel();
-    if (pauseWhenHidden &&
-        !visible &&
+    final bgAudio = widget.store.playbackPreferences.backgroundAudio;
+    final autoPip = _pipCoordinator.shouldAutoEnter;
+
+    if (!visible &&
         (_lifecycleState == AppLifecycleState.paused ||
             _lifecycleState == AppLifecycleState.hidden)) {
-      if (!_lifecyclePaused) {
-        _resumeAfterInterruption = _playIntent;
-        _lifecyclePaused = true;
+      if (!widget.feed && (bgAudio || _listeningMode) && _playIntent) {
+        unawaited(
+          BackgroundAudioService.instance.start(
+            title: _detail.drama.title,
+            episode: '第 ${_detail.episodes[_index].number} 集',
+            isPlaying: _player.state.playing,
+          ),
+        );
+      } else if (autoPip) {
+        Future.delayed(const Duration(milliseconds: 650), () {
+          if (!mounted || _closed) return;
+          if (!_pictureInPictureVisible &&
+              (_lifecycleState == AppLifecycleState.paused ||
+                  _lifecycleState == AppLifecycleState.hidden)) {
+            if (!_lifecyclePaused) {
+              _resumeAfterInterruption = _playIntent;
+              _lifecyclePaused = true;
+            }
+            setState(() => _playIntent = false);
+            unawaited(_player.pause());
+            unawaited(_saveProgress(flush: true));
+          }
+        });
+      } else if (pauseWhenHidden) {
+        if (!_lifecyclePaused) {
+          _resumeAfterInterruption = _playIntent;
+          _lifecyclePaused = true;
+        }
+        setState(() => _playIntent = false);
+        unawaited(_player.pause());
+        unawaited(_saveProgress(flush: true));
       }
-      setState(() => _playIntent = false);
-      unawaited(_player.pause());
-      unawaited(_saveProgress(flush: true));
     }
-    if (visible && _lifecyclePaused) {
-      _lifecyclePaused = false;
-      final resume = _resumeAfterInterruption;
-      _resumeAfterInterruption = false;
-      setState(() => _playIntent = resume);
-      if (resume && !_loading && _error == null && _openedIndex == _index) {
-        unawaited(_player.play());
+    if (visible) {
+      if (!widget.feed && !_listeningMode) {
+        unawaited(BackgroundAudioService.instance.stop());
+      }
+      if (_lifecyclePaused) {
+        _lifecyclePaused = false;
+        final resume = _resumeAfterInterruption;
+        _resumeAfterInterruption = false;
+        setState(() => _playIntent = resume);
+        if (resume && !_loading && _error == null && _openedIndex == _index) {
+          unawaited(_player.play());
+        }
       }
     }
     if (visible && _pendingError) {
@@ -967,242 +926,205 @@ class PlayerScreenState extends State<PlayerScreen>
     }
   }
 
-  String _localizePipError(String? error) {
-    if (error == null || error.trim().isEmpty) {
-      return '无法启动画中画，请检查系统画中画设置或稍后重试';
-    }
-    final lower = error.toLowerCase();
-    if (lower.contains('cannot be completed') ||
-        lower.contains('could not be completed') ||
-        lower.contains('couldn’t be completed')) {
-      return '系统画中画启动未就绪，请稍后重试';
-    }
-    return error;
-  }
+  Future<void> _setListeningMode(bool enabled) async {
+    if (_closed || !mounted || widget.feed) return;
+    setState(() => _listeningMode = enabled);
 
-  Future<void> _enterPictureInPicture() async {
-    if (_closed) return;
-    if (Platform.isIOS &&
-        _player is LunaExoPlayer &&
-        _player.compatibilityPlayback) {
-      _notice('当前视频格式暂不支持系统画中画');
-      return;
-    }
-    if (!_canUsePictureInPicture) {
-      _notice('画中画未开启或当前设备暂不支持');
-      return;
-    }
-    if (_loading) {
-      _notice('正在加载视频，请稍候开启画中画');
-      return;
-    }
-    if (_error != null) {
-      _notice('视频播放出错，无法开启画中画');
-      return;
-    }
-    if (_pictureInPictureRequested) {
-      if (defaultTargetPlatform != TargetPlatform.android) {
-        _notice('正在启动画中画，请稍候...');
-      }
-      return;
-    }
-    _dismissOverlaysForPictureInPicture();
-    final wasPlaying = _player.state.playing;
-    if (Platform.isIOS && wasPlaying) {
-      await _player.pause();
-    }
-    final (width, height) = _pictureInPictureAspectDimensions();
-    if (defaultTargetPlatform != TargetPlatform.android) {
-      _notice('正在启动画中画...');
-    }
-    _setPictureInPictureStatus(requested: true);
-
-    await WidgetsBinding.instance.endOfFrame;
-    if (!mounted || _closed) return;
-
-    final mediaUrl = _plan?.url.isNotEmpty == true
-        ? _plan!.url
-        : (_player is LunaExoPlayer ? _player.mediaUri : '');
-    final headers = _plan?.headers ?? const <String, String>{};
-
-    String targetUrl = mediaUrl;
-    Map<String, String> targetHeaders = headers;
-    final isEncryptedStream =
-        Platform.isIOS &&
-        _plan != null &&
-        _plan!.decryptionKey.isNotEmpty &&
-        !_plan!.local;
-
-    if (isEncryptedStream) {
-      _notice('正在准备画中画视频...');
+    final platform = _player.platform;
+    if (_player is! LunaExoPlayer && platform is NativePlayer) {
       try {
-        final prepared = await _encryptedPlayback.prepare(
-          _plan!,
-          forceCache: true,
-          progress: (val) {
-            if (mounted && !_closed) {
-              _notice('正在准备画中画 ${(val * 100).round()}%');
-            }
-          },
+        await platform.setProperty('vid', enabled ? 'no' : 'auto');
+      } catch (_) {}
+    }
+    if (_closed || !mounted || widget.feed) return;
+
+    if (enabled) {
+      final prefs = widget.store.playbackPreferences;
+      if (!prefs.backgroundAudio) {
+        await saveUserChange(
+          context,
+          () => widget.store.setPlaybackPreferences(
+            prefs.copyWith(backgroundAudio: true),
+          ),
         );
-        if (_closed || !mounted) return;
-        targetUrl = prepared.url;
-        targetHeaders = prepared.headers;
-      } catch (e) {
-        debugPrint('[PiP-Dart] 准备画中画加密视频失败: $e');
-        _notice('准备画中画视频失败: $e');
-        _setPictureInPictureStatus(requested: false);
-        if (Platform.isIOS && wasPlaying && !_closed) {
-          unawaited(_player.play());
-        }
-        return;
       }
-    }
-
-    _pictureInPictureExitTimer?.cancel();
-    _pictureInPictureExitTimer = Timer(const Duration(seconds: 8), () {
-      if (!_closed && _pictureInPictureRequested && !_pictureInPictureActive) {
-        _setPictureInPictureStatus(requested: false);
-        _notice('无法进入画中画，请检查系统设置');
-        if (Platform.isIOS && wasPlaying && !_closed) {
-          unawaited(_player.play());
-        }
+      if (!_playIntent) {
+        setState(() => _playIntent = true);
       }
-    });
-
-    final sourceRect = _pictureInPictureSourceRect();
-    final arguments = <String, dynamic>{
-      'width': width,
-      'height': height,
-      if (targetUrl.isNotEmpty) 'url': targetUrl,
-      if (targetHeaders.isNotEmpty) 'headers': targetHeaders,
-      'title': _detail.drama.title,
-      'dramaId': _detail.drama.id,
-      'episodeIndex': _index,
-      'detail': _detail.toJson(),
-      'position': _player.state.position.inMilliseconds,
-      'speed': _speed,
-    };
-    if (sourceRect != null) arguments.addAll(sourceRect);
-    _syncPictureInPictureSession();
-    debugPrint(
-      '[PiP-Dart] enterPictureInPicture args: url=$targetUrl, pos=${arguments['position']}, sourceRect=$sourceRect',
-    );
-    try {
-      final status = await AppDevice.channel.invokeMapMethod<String, dynamic>(
-        'enterPictureInPicture',
-        arguments,
-      );
-      debugPrint('[PiP-Dart] enterPictureInPicture return: $status');
-      if (!mounted || _closed) return;
-      final supported = status?['supported'] == true;
-      final active = status?['active'] == true;
-      final requested = status?['requested'] == true;
-      final error = status?['error'] as String?;
-      _setPictureInPictureStatus(
-        supported: supported,
-        active: active,
-        requested: requested && !active,
-      );
-      if (!supported) {
-        _pictureInPictureExitTimer?.cancel();
-        _notice('当前系统或设备不支持画中画');
-        if (Platform.isIOS && wasPlaying && !_closed) {
-          unawaited(_player.play());
-        }
-      } else if (!active && !requested) {
-        _pictureInPictureExitTimer?.cancel();
-        _notice(_localizePipError(error));
-        if (Platform.isIOS && wasPlaying && !_closed) {
-          unawaited(_player.play());
-        }
-      }
-    } on PlatformException catch (e) {
-      _pictureInPictureExitTimer?.cancel();
-      _setPictureInPictureStatus(requested: false);
-      _notice(_localizePipError(e.message));
-      if (Platform.isIOS && wasPlaying && !_closed) {
+      if (!_player.state.playing && !_loading && _error == null) {
         unawaited(_player.play());
       }
-    } on MissingPluginException {
-      _pictureInPictureExitTimer?.cancel();
-      _setPictureInPictureStatus(supported: false, requested: false);
-      _notice('当前平台不支持画中画');
-      if (Platform.isIOS && wasPlaying && !_closed) {
-        unawaited(_player.play());
-      }
-    } catch (e) {
-      _pictureInPictureExitTimer?.cancel();
-      _setPictureInPictureStatus(requested: false);
-      _notice('启动画中画异常: $e');
-      if (Platform.isIOS && wasPlaying && !_closed) {
-        unawaited(_player.play());
-      }
-    }
-  }
-
-  Future<void> _restoreFromPictureInPicture() async {
-    try {
-      final status = await AppDevice.channel.invokeMapMethod<String, dynamic>(
-        'stopPictureInPicture',
+      unawaited(
+        BackgroundAudioService.instance.start(
+          title: _detail.drama.title,
+          episode: '第 ${_detail.episodes[_index].number} 集',
+          isPlaying: true,
+        ),
       );
-      final position = (status?['position'] as num?)?.toInt();
-      if (position != null && position > 0) {
-        await _seekTo(Duration(milliseconds: position));
-      }
-    } catch (_) {}
-    _setPictureInPictureStatus(active: false, requested: false);
-    if (_playIntent && !_loading && _error == null) {
-      unawaited(_player.play());
-    }
-  }
-
-  Map<String, int>? _pictureInPictureSourceRect() {
-    final paneContext = _videoPaneKey.currentContext;
-    final renderObject = paneContext?.findRenderObject();
-    if (paneContext == null ||
-        renderObject is! RenderBox ||
-        !renderObject.hasSize) {
-      return null;
-    }
-    final topLeft = renderObject.localToGlobal(Offset.zero);
-    final size = renderObject.size;
-    if (size.width <= 0 || size.height <= 0) return null;
-    final rawRatio = _aspectRatio.isFinite && _aspectRatio > 0
-        ? _aspectRatio
-        : size.width / size.height;
-    final targetRatio = rawRatio.clamp(1 / 2.39, 2.39).toDouble();
-    final containerRatio = size.width / size.height;
-    late final double dx;
-    late final double dy;
-    late final double videoWidth;
-    late final double videoHeight;
-    if (containerRatio > targetRatio) {
-      videoHeight = size.height;
-      videoWidth = size.height * targetRatio;
-      dx = (size.width - videoWidth) / 2;
-      dy = 0;
+      _interactions.hint('已进入后台听剧模式，可熄屏或切换应用继续收听');
     } else {
-      videoWidth = size.width;
-      videoHeight = size.width / targetRatio;
-      dx = 0;
-      dy = (size.height - videoHeight) / 2;
+      if (_foreground) {
+        unawaited(BackgroundAudioService.instance.stop());
+      }
+      _interactions.hint('已切回视频画面');
     }
-    final ratio =
-        MediaQuery.maybeOf(paneContext)?.devicePixelRatio ??
-        View.of(paneContext).devicePixelRatio;
-    final left = ((topLeft.dx + dx) * ratio).round().clamp(0, 100000);
-    final top = ((topLeft.dy + dy) * ratio).round().clamp(0, 100000);
-    final right = ((topLeft.dx + dx + videoWidth) * ratio).round().clamp(
-      0,
-      100000,
+  }
+
+  Future<void> _toggleBackgroundAudio() async {
+    await _setListeningMode(!_listeningMode);
+  }
+
+  Widget _buildListeningOverlay(BuildContext context) {
+    final episode = _detail.episodes[_index];
+    final playing = _player.state.playing || _playIntent;
+    return ColoredBox(
+      key: const ValueKey('player-listening-overlay'),
+      color: AppColors.black,
+      child: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 84,
+                    height: 84,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: AppColors.hongguoRed.withValues(alpha: 0.16),
+                      border: Border.all(
+                        color: AppColors.hongguoRed.withValues(alpha: 0.55),
+                        width: 1.5,
+                      ),
+                    ),
+                    child: Icon(
+                      playing
+                          ? Icons.headphones_rounded
+                          : Icons.headphones_outlined,
+                      size: 40,
+                      color: AppColors.hongguoRed,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    _detail.drama.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: AppColors.white,
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '第 ${episode.number} 集 · ${playing ? '后台听剧中（支持熄屏/切应用播放）' : '已暂停'}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: AppColors.white70,
+                      fontSize: 13,
+                    ),
+                  ),
+                  const SizedBox(height: 22),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      IconButton(
+                        tooltip: '上一集',
+                        onPressed: _index > 0 ? () => _play(_index - 1) : null,
+                        icon: const Icon(
+                          Icons.skip_previous_rounded,
+                          size: 32,
+                          color: AppColors.white,
+                        ),
+                      ),
+                      const SizedBox(width: 16),
+                      FilledButton(
+                        key: const ValueKey('listening-toggle-playback'),
+                        onPressed: _togglePlayback,
+                        style: FilledButton.styleFrom(
+                          shape: const CircleBorder(),
+                          padding: const EdgeInsets.all(16),
+                          backgroundColor: AppColors.hongguoRed,
+                        ),
+                        child: Icon(
+                          playing
+                              ? Icons.pause_rounded
+                              : Icons.play_arrow_rounded,
+                          size: 32,
+                          color: AppColors.white,
+                        ),
+                      ),
+                      const SizedBox(width: 16),
+                      IconButton(
+                        tooltip: '下一集',
+                        onPressed: _index + 1 < _detail.episodes.length
+                            ? () => _play(_index + 1)
+                            : null,
+                        icon: const Icon(
+                          Icons.skip_next_rounded,
+                          size: 32,
+                          color: AppColors.white,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 20),
+                  Wrap(
+                    spacing: 12,
+                    runSpacing: 8,
+                    alignment: WrapAlignment.center,
+                    children: [
+                      OutlinedButton.icon(
+                        key: const ValueKey('listening-exit-mode'),
+                        onPressed: () => unawaited(_setListeningMode(false)),
+                        icon: const Icon(
+                          Icons.ondemand_video_rounded,
+                          size: 18,
+                        ),
+                        label: const Text('切回视频画面'),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppColors.white,
+                          side: const BorderSide(color: AppColors.white24),
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: _back,
+                        icon: const Icon(Icons.arrow_back_rounded, size: 18),
+                        label: const Text('退出播放'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: AppColors.white70,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
     );
-    final bottom = ((topLeft.dy + dy + videoHeight) * ratio).round().clamp(
-      0,
-      100000,
-    );
-    if (right <= left || bottom <= top) return null;
-    return {'left': left, 'top': top, 'right': right, 'bottom': bottom};
+  }
+
+  Future<void> _enterPictureInPicture() =>
+      _pipCoordinator.enterPictureInPicture();
+
+  Future<void> _restoreFromPictureInPicture() =>
+      _pipCoordinator.restoreFromPictureInPicture();
+
+  Future<void> _togglePictureInPicture() async {
+    if (_television || !_canUsePictureInPicture) return;
+    if (_pictureInPictureVisible) {
+      await _restoreFromPictureInPicture();
+    } else {
+      await _enterPictureInPicture();
+    }
   }
 
   void _attachLanPlayback() {
@@ -1313,6 +1235,111 @@ class PlayerScreenState extends State<PlayerScreen>
     }
   }
 
+  void _onCastServiceChanged() {
+    if (mounted && !_closed) {
+      setState(() {});
+    }
+  }
+
+  void _handleExternalCastActivated() {
+    if (!mounted || _closed) return;
+    _playIntent = false;
+    unawaited(_player.pause());
+    unawaited(_saveProgress(flush: true));
+    setState(() {});
+  }
+
+  void _handleExternalCastStopped(double resumePos) {
+    if (!mounted || _closed) return;
+    setState(() => _playIntent = true);
+    unawaited(_play(_index, position: resumePos));
+  }
+
+  void _handleExternalCastEnded(int episodeIndex) {
+    if (!mounted || _closed) return;
+    if (_autoAdvance &&
+        episodeIndex == _index &&
+        _index + 1 < _detail.episodes.length) {
+      unawaited(_play(_index + 1));
+    }
+  }
+
+  Future<void> _openCast() async {
+    if (_panelOpen || _closed || _loading || widget.feed) return;
+    _interactions.cancel();
+    setState(() => _panelOpen = true);
+    try {
+      await showHawCastSheet(
+        context,
+        onCastToDevice: (device) async {
+          final index = _index;
+          final castPlan = await HawCastPlayerHelper.resolveCastablePlan(
+            drama: _detail.drama,
+            episode: _detail.episodes[index],
+            currentPlan: _plan,
+            encryptedPlayback: _encryptedPlayback,
+            repository: widget.repository,
+            requestedQuality: _requestedQuality,
+          );
+          if (castPlan == null) return false;
+          final req = HawCastPlayerHelper.buildPlayRequest(
+            detail: _detail,
+            episodeIndex: index,
+            plan: castPlan,
+            startPosition: _currentPosition,
+          );
+          final ok = await HawCastService.instance.startCasting(device, req);
+          if (ok && mounted && !_closed) {
+            _plan ??= castPlan;
+            _playIntent = false;
+            await _player.pause();
+            await _saveProgress(flush: true);
+            if (mounted) setState(() {});
+          }
+          return ok;
+        },
+        onStartAirPlay: HawCastService.instance.isAirPlaySupported
+            ? () async {
+                final index = _index;
+                final plan = await HawCastPlayerHelper.resolveAirPlayPlan(
+                  drama: _detail.drama,
+                  episode: _detail.episodes[index],
+                  currentPlan: _plan,
+                  encryptedPlayback: _encryptedPlayback,
+                  repository: widget.repository,
+                  requestedQuality: _requestedQuality,
+                );
+                if (plan == null) return false;
+                _plan ??= plan;
+                return HawCastService.instance.startAirPlayCast(
+                  plan: plan,
+                  title: '第 ${_detail.episodes[index].number} 集',
+                  dramaTitle: _detail.drama.title,
+                  episodeIndex: index,
+                  startPosition: _currentPosition,
+                  rate: _speed,
+                );
+              }
+            : null,
+        onDisconnect: () {
+          unawaited(_stopCast());
+        },
+      );
+    } finally {
+      if (mounted && !_closed) setState(() => _panelOpen = false);
+    }
+  }
+
+  Future<void> _stopCast() async {
+    final resumePos = HawCastService.instance.status.position;
+    await HawCastService.instance.stopCasting();
+    if (!mounted || _closed) return;
+    setState(() {
+      _playIntent = true;
+    });
+    await _play(_index, position: resumePos);
+  }
+
   void _setBackgroundWorkAllowed(bool allowed) {
     if (_backgroundWorkAllowed == allowed) return;
     _backgroundWorkAllowed = allowed;
@@ -1333,6 +1360,7 @@ class PlayerScreenState extends State<PlayerScreen>
     final buffered = state.buffer.inMilliseconds - position;
     final headroom =
         _foreground &&
+        !_castingActive &&
         !_loading &&
         _error == null &&
         _openedIndex == _index &&
@@ -1428,6 +1456,26 @@ class PlayerScreenState extends State<PlayerScreen>
       final fullscreen = _showFullscreen;
       if (_systemFullscreen == fullscreen) return;
       _systemFullscreen = fullscreen;
+      if (fullscreen &&
+          widget.initialFullscreen &&
+          _mobile &&
+          !AppDevice.isPadDevice &&
+          !_isTablet) {
+        unawaited(
+          _orientationController?.setPlayback(
+                this,
+                fullscreen: true,
+                aspectRatio: _aspectRatio,
+              ) ??
+              SystemChrome.setPreferredOrientations(
+                AppOrientationController.orientations(
+                  television: _television,
+                  fullscreen: true,
+                  aspectRatio: _aspectRatio,
+                ),
+              ),
+        );
+      }
       unawaited(
         SystemChrome.setEnabledSystemUIMode(
           fullscreen ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
@@ -1493,6 +1541,7 @@ class PlayerScreenState extends State<PlayerScreen>
             current,
             decryptedStream: _encryptedPlayback.isStreamPlan(current),
             allowCache:
+                !_encryptedVideoOutputFailed &&
                 _player is LunaExoPlayer &&
                 (Platform.isAndroid || Platform.isIOS),
           );
@@ -1512,7 +1561,9 @@ class PlayerScreenState extends State<PlayerScreen>
             await widget.repository.release(current.session);
           }
         });
-      } catch (_) {}
+      } catch (e) {
+        DiaryService.warn('Recover', '恢复过程释放资源异常', e);
+      }
       if (mounted && !_closed && ticket == _generation) {
         setState(() {
           _loading = false;
@@ -1834,16 +1885,36 @@ class PlayerScreenState extends State<PlayerScreen>
       }
       _savedProgressKey = progressKey;
       if (mounted && !_closed && _saveWarning != null) {
+        _saveWarningTimer?.cancel();
         setState(() => _saveWarning = null);
       }
     } catch (error) {
-      if (mounted && !_closed && _saveWarning == null) {
-        setState(
-          () => _saveWarning = error is HongguoAccountFailure
-              ? '账号观看进度尚未同步，请检查网络后重试。'
-              : '观看进度尚未保存，请检查存储空间后重试。',
-        );
+      if (mounted && !_closed) {
+        if (!flush) return;
+        if (!_saveWarningDismissed) {
+          _saveWarningTimer?.cancel();
+          setState(
+            () => _saveWarning = error is HongguoAccountFailure
+                ? '账号观看进度尚未同步，请检查网络后重试。'
+                : '观看进度尚未保存，请检查存储空间后重试。',
+          );
+          _saveWarningTimer = Timer(const Duration(seconds: 4), () {
+            if (mounted && !_closed && _saveWarning != null) {
+              setState(() => _saveWarning = null);
+            }
+          });
+        }
       }
+    }
+  }
+
+  void _dismissSaveWarning() {
+    _saveWarningTimer?.cancel();
+    if (mounted && !_closed) {
+      setState(() {
+        _saveWarning = null;
+        _saveWarningDismissed = true;
+      });
     }
   }
 
@@ -1851,6 +1922,178 @@ class PlayerScreenState extends State<PlayerScreen>
     final next = _operations.catchError((Object _) {}).then((_) => operation());
     _operations = next;
     return next;
+  }
+
+  Future<void> _captureTransitionSnapshot(int nextIndex) async {
+    if (_closed ||
+        !mounted ||
+        widget.videoBuilder != null ||
+        _openedIndex < 0) {
+      return;
+    }
+    try {
+      final boundary =
+          _videoCaptureKey.currentContext?.findRenderObject()
+              as RenderRepaintBoundary?;
+      if (boundary == null || !boundary.hasSize) return;
+      final dpr = (MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0).clamp(
+        1.0,
+        2.0,
+      );
+      final image = await boundary
+          .toImage(pixelRatio: dpr)
+          .timeout(const Duration(milliseconds: 120));
+      if (_closed || !mounted) {
+        image.dispose();
+        return;
+      }
+      _snapshotFadeTimer?.cancel();
+      final previous = _transitionSnapshot;
+      setState(() {
+        _transitionSnapshot = image;
+        _transitionSnapshotVisible = true;
+        _transitionDirection = nextIndex >= _index ? 1 : -1;
+      });
+      previous?.dispose();
+    } catch (_) {}
+  }
+
+  void _dismissTransitionSnapshot({bool immediate = false}) {
+    _switchingHintTimer?.cancel();
+    _snapshotFadeTimer?.cancel();
+    final current = _transitionSnapshot;
+    if (current == null) {
+      if (_transitionSnapshotVisible || _switchingSlowHint) {
+        setState(() {
+          _transitionSnapshotVisible = false;
+          _switchingSlowHint = false;
+        });
+      }
+      return;
+    }
+    if (immediate || !mounted || _closed) {
+      _transitionSnapshot = null;
+      _transitionSnapshotVisible = false;
+      _switchingSlowHint = false;
+      current.dispose();
+      if (mounted && !_closed) setState(() {});
+      return;
+    }
+    setState(() {
+      _transitionSnapshotVisible = false;
+      _switchingSlowHint = false;
+    });
+    _snapshotFadeTimer = Timer(const Duration(milliseconds: 260), () {
+      if (_transitionSnapshot == current) {
+        if (mounted && !_closed) {
+          setState(() => _transitionSnapshot = null);
+        } else {
+          _transitionSnapshot = null;
+        }
+        current.dispose();
+      }
+    });
+  }
+
+  void _finishEpisodeSwitchLoading() {
+    _switchingHintTimer?.cancel();
+    if (!mounted || _closed) return;
+    setState(() {
+      _loading = false;
+      _switchingEpisode = false;
+      _switchingSlowHint = false;
+    });
+    _dismissTransitionSnapshot();
+  }
+
+  Future<void> _waitForNextFrameReady(
+    int ticket, {
+    bool startPlaybackAfterReady = false,
+  }) async {
+    if (_closed ||
+        !mounted ||
+        ticket != _generation ||
+        widget.videoBuilder != null) {
+      if (startPlaybackAfterReady &&
+          !_closed &&
+          mounted &&
+          ticket == _generation) {
+        await _player.play();
+      }
+      return;
+    }
+    if (_player is LunaExoPlayer) {
+      try {
+        await _player.waitForVideoFrame().timeout(
+          const Duration(milliseconds: 600),
+        );
+      } catch (_) {}
+      if (startPlaybackAfterReady &&
+          !_closed &&
+          mounted &&
+          ticket == _generation) {
+        await _player.play();
+      }
+    } else if (_video != null) {
+      final ready = Completer<void>();
+      late final StreamSubscription<bool> bufSub;
+      late final StreamSubscription<VideoParams> paramSub;
+      void check() {
+        if (ready.isCompleted) return;
+        if (!_player.state.buffering &&
+            (_player.state.width ?? 0) > 0 &&
+            _player.state.duration > Duration.zero) {
+          ready.complete();
+        }
+      }
+
+      bufSub = _player.stream.buffering.listen((_) => check());
+      paramSub = _player.stream.videoParams.listen((_) => check());
+      check();
+      await ready.future.timeout(
+        const Duration(milliseconds: 700),
+        onTimeout: () {},
+      );
+      await bufSub.cancel();
+      await paramSub.cancel();
+
+      if (startPlaybackAfterReady &&
+          !_closed &&
+          mounted &&
+          ticket == _generation) {
+        final initialPos = _player.state.position;
+        final advanced = Completer<void>();
+        late final StreamSubscription<Duration> posSub;
+        posSub = _player.stream.position.listen((pos) {
+          if (!advanced.isCompleted && pos != initialPos) {
+            advanced.complete();
+          }
+        });
+        await _player.play();
+        await advanced.future.timeout(
+          const Duration(milliseconds: 350),
+          onTimeout: () {},
+        );
+        await posSub.cancel();
+      } else {
+        try {
+          await _video.waitUntilFirstFrameRendered.timeout(
+            const Duration(milliseconds: 300),
+          );
+        } catch (_) {}
+      }
+    }
+    if (!_closed && mounted && ticket == _generation) {
+      final frame = Completer<void>();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!frame.isCompleted) frame.complete();
+      });
+      WidgetsBinding.instance.scheduleFrame();
+      await frame.future.timeout(
+        const Duration(milliseconds: 100),
+        onTimeout: () {},
+      );
+    }
   }
 
   Future<void> _play(
@@ -1861,7 +2104,7 @@ class PlayerScreenState extends State<PlayerScreen>
     bool playWhenReady = true,
     PlaybackPlan? handoffPlan,
     PlaybackPlan? selectedRoute,
-    bool showControlsOnReady = true,
+    bool? showControlsOnReady,
   }) async {
     await _playbackLease?.ready;
     if (_closed ||
@@ -1877,6 +2120,9 @@ class PlayerScreenState extends State<PlayerScreen>
       if (_closed || previousGeneration != _generation) return;
     }
     _interactions.cancel();
+    _saveWarningTimer?.cancel();
+    _saveWarning = null;
+    _saveWarningDismissed = false;
     if (widget.handoff != null &&
         handoffPlan == null &&
         recoveryAction == null) {
@@ -1885,7 +2131,7 @@ class PlayerScreenState extends State<PlayerScreen>
     }
     if (index != _index) _forceOnline = false;
     final forceEncryptedCache =
-        _encryptedVideoOutputFailed ||
+        !_encryptedVideoOutputFailed &&
         (recoveryAction != null &&
             (_recovery.cacheAttempted ||
                 (_plan?.decryptionKey.isNotEmpty ?? false)));
@@ -1902,7 +2148,18 @@ class PlayerScreenState extends State<PlayerScreen>
             : null);
     _preloader.clear();
     _setBackgroundWorkAllowed(false);
+    final isEpisodeSwitch =
+        recoveryAction == null && (_openedIndex >= 0 || _plan != null);
+    final previousOpenedIndex = _openedIndex;
     final ticket = ++_generation;
+    if (isEpisodeSwitch && previousOpenedIndex >= 0) {
+      await _captureTransitionSnapshot(index);
+      if (_closed ||
+          widget.store.profileEpoch != _profileEpoch ||
+          ticket != _generation) {
+        return;
+      }
+    }
     _enhancement.suspend();
     _seekSequence++;
     _danmaku.setPlan(null);
@@ -1910,6 +2167,7 @@ class PlayerScreenState extends State<PlayerScreen>
     _pendingError = false;
     _requireRecovery = false;
     _errorTimer?.cancel();
+    _switchingHintTimer?.cancel();
     _health.reset();
     if (recoveryAction == null) {
       _recovery.reset();
@@ -1920,7 +2178,11 @@ class PlayerScreenState extends State<PlayerScreen>
       }
     }
     _resumePosition = position;
-    _showControlsOnPlaybackReady = showControlsOnReady;
+    final effectiveShowControls =
+        showControlsOnReady ??
+        (!_preferences.quietEpisodeAdvance ||
+            (!_television && !_showFullscreen));
+    _showControlsOnPlaybackReady = effectiveShowControls;
     if (widget.feedPlayback != null) {
       if (!_feedPreparing) _feedVolume = _player.state.volume;
       _feedPreparing = true;
@@ -1930,13 +2192,19 @@ class PlayerScreenState extends State<PlayerScreen>
       widget.feedPlayback!.finished = false;
     }
     final isSeamlessAdvance =
-        !showControlsOnReady &&
+        !effectiveShowControls &&
         recoveryAction == null &&
         (index == _index + 1 || warmed != null);
+    if (!isEpisodeSwitch) {
+      _dismissTransitionSnapshot(immediate: true);
+    }
     setState(() {
       _index = index;
       _loading =
-          widget.feedPlayback != null || !isSeamlessAdvance && warmed == null;
+          widget.feedPlayback != null ||
+          !isEpisodeSwitch && !isSeamlessAdvance && warmed == null;
+      _switchingEpisode = isEpisodeSwitch;
+      _switchingSlowHint = false;
       _error = null;
       _localFailure = false;
       _loadingMessage = switch (recoveryAction) {
@@ -1947,6 +2215,13 @@ class PlayerScreenState extends State<PlayerScreen>
         _ => '正在准备播放',
       };
     });
+    if (isEpisodeSwitch) {
+      _switchingHintTimer = Timer(const Duration(milliseconds: 650), () {
+        if (mounted && !_closed && ticket == _generation && _switchingEpisode) {
+          setState(() => _switchingSlowHint = true);
+        }
+      });
+    }
     LanController.current?.detachPlayback(_lanIdentity);
     _lanIdentity = Object();
     _attachLanPlayback();
@@ -1966,7 +2241,9 @@ class PlayerScreenState extends State<PlayerScreen>
         _feedPrepared = false;
         if (_closed || ticket != _generation) return;
         _openedIndex = -1;
-        if (!isSeamlessAdvance || _player is LunaExoPlayer) {
+        if (isEpisodeSwitch) {
+          await _player.pause();
+        } else if (!isSeamlessAdvance || _player is LunaExoPlayer) {
           await _player.stop();
           _updateVideoAspectRatio(const VideoParams());
         }
@@ -2007,6 +2284,79 @@ class PlayerScreenState extends State<PlayerScreen>
               online: _forceOnline,
             );
       if (prepared == null) {
+        return;
+      }
+      if (_castingActive &&
+          HawCastService.instance.mode == CastProtocolMode.airplay) {
+        final airPlayPlan = await HawCastPlayerHelper.resolveAirPlayPlan(
+          drama: _detail.drama,
+          episode: _detail.episodes[index],
+          currentPlan: prepared,
+          encryptedPlayback: _encryptedPlayback,
+          repository: widget.repository,
+          requestedQuality: _requestedQuality,
+        );
+        if (airPlayPlan == null) {
+          throw AppFailure('当前剧集暂无可用的 AirPlay 投屏地址');
+        }
+        final ok = await HawCastService.instance.replaceAirPlayEpisode(
+          plan: airPlayPlan,
+          title: '第 ${_detail.episodes[index].number} 集',
+          dramaTitle: _detail.drama.title,
+          episodeIndex: index,
+          startPosition: position > 0 ? position : 0.0,
+          rate: _speed,
+        );
+        if (!ok) {
+          throw AppFailure('切换下一集 AirPlay 视频失败');
+        }
+        if (_closed || ticket != _generation) return;
+        _plan = airPlayPlan;
+        _openedIndex = index;
+        if (mounted) {
+          _finishEpisodeSwitchLoading();
+          _danmaku.setPlan(airPlayPlan);
+          _syncDanmaku();
+          _menuRevision.value++;
+        }
+        return;
+      }
+      if (_castingActive && HawCastService.instance.activeDevice != null) {
+        final castPlan = HawCastPlayerHelper.isRemotePlayablePlan(prepared)
+            ? prepared
+            : await HawCastPlayerHelper.resolveCastablePlan(
+                drama: _detail.drama,
+                episode: _detail.episodes[index],
+                currentPlan: prepared,
+                encryptedPlayback: _encryptedPlayback,
+                repository: widget.repository,
+                requestedQuality: _requestedQuality,
+              );
+        if (castPlan == null) {
+          throw AppFailure('当前剧集暂无可用的在线投屏地址');
+        }
+        final req = HawCastPlayerHelper.buildPlayRequest(
+          detail: _detail,
+          episodeIndex: index,
+          plan: castPlan,
+          startPosition: position > 0 ? position : 0.0,
+        );
+        final ok = await HawCastService.instance.startCasting(
+          HawCastService.instance.activeDevice!,
+          req,
+        );
+        if (!ok) {
+          throw AppFailure('推送剧集至投屏设备失败，请检查设备连接');
+        }
+        if (_closed || ticket != _generation) return;
+        _plan = castPlan;
+        _openedIndex = index;
+        if (mounted) {
+          _finishEpisodeSwitchLoading();
+          _danmaku.setPlan(castPlan);
+          _syncDanmaku();
+          _menuRevision.value++;
+        }
         return;
       }
       if (Platform.isAndroid || Platform.isIOS) {
@@ -2084,6 +2434,12 @@ class PlayerScreenState extends State<PlayerScreen>
               'seg_max_retry=3',
               'strict=experimental',
               'allowed_extensions=ALL',
+              if (!plan.local) ...[
+                'reconnect=1',
+                'reconnect_streamed=1',
+                'reconnect_delay_max=2',
+                'rw_timeout=6000000',
+              ],
               plan.local
                   ? 'protocol_whitelist=[file,crypto,data]'
                   : 'protocol_whitelist=[http,https,tcp,tls,crypto,data,file]',
@@ -2091,7 +2447,7 @@ class PlayerScreenState extends State<PlayerScreen>
                 'decryption_key=${plan.decryptionKey}',
             ].join(','),
           );
-          await platform.setProperty('network-timeout', '20');
+          await platform.setProperty('network-timeout', '8');
         }
         _plan = plan;
         installed = true;
@@ -2101,6 +2457,12 @@ class PlayerScreenState extends State<PlayerScreen>
         );
         if (_player is LunaExoPlayer) _player.engine = _engine;
         if (widget.feedPlayback != null) await _player.setVolume(0);
+        final shouldStartPlay =
+            widget.feedPlayback == null && _foreground && _playIntent;
+        final deferPlayForFrame =
+            shouldStartPlay &&
+            widget.videoBuilder == null &&
+            _player is! LunaExoPlayer;
         await _player.open(
           Media(
             plan.url,
@@ -2110,7 +2472,7 @@ class PlayerScreenState extends State<PlayerScreen>
                 ? Duration(milliseconds: (position * 1000).round())
                 : null,
           ),
-          play: widget.feedPlayback == null && _foreground && _playIntent,
+          play: deferPlayForFrame ? false : shouldStartPlay,
         );
         if (_closed || ticket != _generation) {
           return;
@@ -2134,21 +2496,36 @@ class PlayerScreenState extends State<PlayerScreen>
         });
         _health.reset();
         await _interactions.applySpeed();
-        feedRedirect = await _prepareFeedPlayback(ticket, index, position);
-        if (!_feedOperationCurrent(ticket) || feedRedirect != null) return;
+        if (widget.feedPlayback != null) {
+          feedRedirect = await _prepareFeedPlayback(ticket, index, position);
+          if (!_feedOperationCurrent(ticket) || feedRedirect != null) return;
+        } else {
+          await _waitForNextFrameReady(
+            ticket,
+            startPlaybackAfterReady: deferPlayForFrame,
+          );
+        }
+        if (!_feedOperationCurrent(ticket)) return;
         _enhancement.mediaReady();
         _attachLanPlayback();
+        _finishEpisodeSwitchLoading();
+        _refreshFeedPlaybackMetadata();
         if (mounted && !_closed && ticket == _generation) {
-          setState(() {
-            _loading = false;
-          });
-          _refreshFeedPlaybackMetadata();
           _danmaku.setPlan(plan);
           _syncDanmaku();
           _syncPreload();
           _acknowledgeHandoff();
           _menuRevision.value++;
           _syncNativePictureInPictureConfig();
+          if (BackgroundAudioService.instance.isRunning) {
+            unawaited(
+              BackgroundAudioService.instance.update(
+                title: _detail.drama.title,
+                episode: '第 ${_detail.episodes[_index].number} 集',
+                isPlaying: true,
+              ),
+            );
+          }
           if (_pictureInPictureActive) {
             _syncPictureInPictureSession();
           }
@@ -2204,8 +2581,12 @@ class PlayerScreenState extends State<PlayerScreen>
             await widget.repository.release(prepared.session);
           }
           if (mounted && !_closed && ticket == _generation) {
+            _switchingHintTimer?.cancel();
+            _dismissTransitionSnapshot(immediate: true);
             setState(() {
               _loading = false;
+              _switchingEpisode = false;
+              _switchingSlowHint = false;
               _localFailure =
                   (error is AppFailure && error.code == 'local_media') ||
                   (widget.localOnly && !_forceOnline);
@@ -2217,6 +2598,15 @@ class PlayerScreenState extends State<PlayerScreen>
               widget.handoff?.fail(_error!);
             });
             _syncNativePictureInPictureConfig();
+            if (BackgroundAudioService.instance.isRunning) {
+              unawaited(
+                BackgroundAudioService.instance.update(
+                  title: _detail.drama.title,
+                  episode: '第 ${_detail.episodes[_index].number} 集',
+                  isPlaying: true,
+                ),
+              );
+            }
           }
         }
       } else if (prepared != null && !installed) {
@@ -2258,15 +2648,92 @@ class PlayerScreenState extends State<PlayerScreen>
     _refreshFeedPlaybackMetadata();
   }
 
+  bool get _isTablet {
+    if (!_mobile) return false;
+    if (AppLayout.isPad(context)) return true;
+    final size = MediaQuery.maybeSizeOf(context);
+    return defaultTargetPlatform == TargetPlatform.iOS &&
+        size != null &&
+        size.shortestSide >= 700;
+  }
+
   bool get _showFullscreen =>
       _fullscreen ||
       !widget.feed &&
           (_television ||
               (_mobile &&
                   !_automaticFullscreenSuppressed &&
-                  _videoAspectRatio != null &&
-                  _aspectRatio > 1 &&
-                  MediaQuery.orientationOf(context) == Orientation.landscape));
+                  MediaQuery.orientationOf(context) == Orientation.landscape &&
+                  (_isTablet ||
+                      (_videoAspectRatio != null && _aspectRatio >= 1))));
+
+  @override
+  void onWindowEnterFullScreen() {
+    if (!mounted || _closed) return;
+    setState(() {
+      _preDesktopWindowFullscreen ??= _fullscreen;
+      _desktopFullscreen = true;
+      _fullscreen = true;
+    });
+  }
+
+  @override
+  void onWindowLeaveFullScreen() {
+    if (!mounted || _closed) return;
+    final restoreFullscreen = _preDesktopWindowFullscreen;
+    setState(() {
+      _desktopFullscreen = false;
+      _enteredDesktopFullscreenFromPlayer = false;
+      if (restoreFullscreen != null) {
+        _fullscreen = restoreFullscreen;
+      }
+      _preDesktopWindowFullscreen = null;
+    });
+  }
+
+  Future<void> _toggleDesktopFullscreen() async {
+    if (!_isDesktopWindowHost || _rotating || _television) {
+      return;
+    }
+    final target = !_desktopFullscreen;
+    final prevDesktop = _desktopFullscreen;
+    final prevFullscreen = _fullscreen;
+    final prevPreFullscreen = _preDesktopWindowFullscreen;
+    final prevEntered = _enteredDesktopFullscreenFromPlayer;
+    _interactions.cancel();
+    _rotating = true;
+    setState(() {
+      if (target) {
+        _preDesktopWindowFullscreen ??= _fullscreen;
+        _desktopFullscreen = true;
+        _fullscreen = true;
+        _enteredDesktopFullscreenFromPlayer = true;
+      } else {
+        _desktopFullscreen = false;
+        _enteredDesktopFullscreenFromPlayer = false;
+        if (_preDesktopWindowFullscreen != null) {
+          _fullscreen = _preDesktopWindowFullscreen!;
+          _preDesktopWindowFullscreen = null;
+        }
+      }
+    });
+    try {
+      await windowManager.setFullScreen(target);
+    } catch (e) {
+      DiaryService.warn('Screen', '全桌面全屏切换失败', e);
+      if (mounted && !_closed) {
+        setState(() {
+          _desktopFullscreen = prevDesktop;
+          _fullscreen = prevFullscreen;
+          _preDesktopWindowFullscreen = prevPreFullscreen;
+          _enteredDesktopFullscreenFromPlayer = prevEntered;
+        });
+        _notice('无法切换桌面全屏，请重试');
+      }
+    } finally {
+      _rotating = false;
+    }
+  }
 
   Future<void> _rotate() async {
     if (_rotating || _television) {
@@ -2283,10 +2750,8 @@ class PlayerScreenState extends State<PlayerScreen>
     });
     final orientationRatio = widget.feed && fullscreen ? 16 / 9 : _aspectRatio;
     try {
-      if (Platform.isWindows) {
-        await windowManager.setFullScreen(fullscreen);
-      } else if (_mobile) {
-        if (!AppDevice.isPadDevice) {
+      if (_mobile) {
+        if (!AppDevice.isPadDevice && !_isTablet) {
           await (_orientationController?.setPlayback(
                 this,
                 fullscreen: fullscreen,
@@ -2301,7 +2766,8 @@ class PlayerScreenState extends State<PlayerScreen>
               ));
         }
       }
-    } catch (_) {
+    } catch (e) {
+      DiaryService.warn('Screen', '全屏旋转切换失败', e);
       if (mounted && !_closed) {
         setState(() {
           _fullscreen = previous;
@@ -2395,7 +2861,8 @@ class PlayerScreenState extends State<PlayerScreen>
     try {
       await widget.store.toggleFavorite(_detail.drama);
       if (mounted && !_closed) setState(() {});
-    } catch (_) {
+    } catch (e) {
+      DiaryService.warn('Store', '保存追剧记录失败', e);
       _notice('追剧记录未能保存，请检查存储空间后重试');
     }
   }
@@ -2404,7 +2871,8 @@ class PlayerScreenState extends State<PlayerScreen>
     if (!_supportsDanmaku) return;
     try {
       await _setPreferences(_preferences.copyWith(danmaku: !_danmakuEnabled));
-    } catch (_) {
+    } catch (e) {
+      DiaryService.warn('Danmaku', '保存弹幕偏好失败', e);
       _notice('弹幕偏好未能保存，请重试');
     }
   }
@@ -2437,7 +2905,8 @@ class PlayerScreenState extends State<PlayerScreen>
     try {
       _danmaku.retry();
       _menuRevision.value++;
-    } catch (_) {
+    } catch (e) {
+      DiaryService.warn('Danmaku', '弹幕重试异常', e);
       _notice('弹幕重试失败，请稍后再试');
     }
   }
@@ -2721,7 +3190,8 @@ class PlayerScreenState extends State<PlayerScreen>
     try {
       await _player.seek(target);
       succeeded = true;
-    } catch (_) {
+    } catch (e) {
+      DiaryService.warn('Seek', '跳播寻址失败 target=$target', e);
       _notice('跳转失败，请重试');
     } finally {
       if (!_closed && ticket == _seekSequence && generation == _generation) {
@@ -2816,6 +3286,8 @@ class PlayerScreenState extends State<PlayerScreen>
         enhancementForUi: _enhancementForUi,
         danmakuController: _danmaku,
         preloader: _preloader,
+        decoderMode: _preferences.decoderMode,
+        quietEpisodeAdvance: _preferences.quietEpisodeAdvance,
       );
     } finally {
       if (mounted && !_closed) setState(() => _panelOpen = false);
@@ -2831,15 +3303,21 @@ class PlayerScreenState extends State<PlayerScreen>
           danmaku: selection.danmaku,
           preload: selection.preload ?? _preloadEnabled,
           enhancement: selection.enhancement,
+          decoderMode: selection.decoderMode,
+          quietEpisodeAdvance:
+              selection.quietEpisodeAdvance ?? _preferences.quietEpisodeAdvance,
         ),
       );
-    } catch (_) {
+    } catch (e) {
+      DiaryService.warn('Preferences', '播放偏好保存失败', e);
       _notice('播放偏好未能保存，请重试');
     }
   }
 
   void _back() {
-    if (_showFullscreen && !_television) {
+    if (_desktopFullscreen && !_television) {
+      unawaited(_toggleDesktopFullscreen());
+    } else if (_showFullscreen && !_television) {
       _rotate();
     } else if (_television) {
       Navigator.of(context).pop();
@@ -2859,6 +3337,15 @@ class PlayerScreenState extends State<PlayerScreen>
       PipManager.instance.retainPlaybackResource(_encryptedPlayback.close);
     }
     _closed = true;
+    if (!widget.feed) {
+      final castService = HawCastService.instance;
+      castService.removeListener(_onCastServiceChanged);
+      if (castService.onExternalCastActivated == _handleExternalCastActivated) {
+        castService.onExternalCastActivated = null;
+        castService.onExternalCastStopped = null;
+        castService.onExternalCastEnded = null;
+      }
+    }
     _syncNativePictureInPictureConfig(force: true);
     if (_player is LunaExoPlayer) {
       _player.prepareForDispose();
@@ -2871,11 +3358,19 @@ class PlayerScreenState extends State<PlayerScreen>
     _danmaku.external?.dispose();
     _preloader.dispose();
     _generation++;
+    if (!widget.feed) {
+      BackgroundAudioService.instance.unregisterCallbacks();
+      unawaited(BackgroundAudioService.instance.stop());
+    }
     WidgetsBinding.instance.removeObserver(this);
+    if (_isDesktopWindowHost && !widget.feed) {
+      windowManager.removeListener(this);
+    }
     _saveTimer?.cancel();
+    _saveWarningTimer?.cancel();
     _healthTimer?.cancel();
     _errorTimer?.cancel();
-    _pictureInPictureExitTimer?.cancel();
+    _pipCoordinator.dispose();
     _diagnosticsTimer?.cancel();
     _volumeSaveTimer?.cancel();
     final latestVolume = _player.state.volume;
@@ -2887,9 +3382,10 @@ class PlayerScreenState extends State<PlayerScreen>
         ),
       );
     }
-    if (_pictureInPictureHandlerInstalled) {
-      PipManager.instance.notifyPlayerDisposed();
-    }
+    _switchingHintTimer?.cancel();
+    _snapshotFadeTimer?.cancel();
+    _transitionSnapshot?.dispose();
+    _transitionSnapshot = null;
     _interactions.dispose();
     _playerFocus.dispose();
     _menuRevision.dispose();
@@ -2923,8 +3419,10 @@ class PlayerScreenState extends State<PlayerScreen>
         (_) => widget.onFullscreenChanged?.call(false),
       );
     }
-    if ((!widget.feed || _fullscreen) && Platform.isWindows) {
-      unawaited(windowManager.setFullScreen(false));
+    if (!widget.feed &&
+        _isDesktopWindowHost &&
+        _enteredDesktopFullscreenFromPlayer) {
+      unawaited(windowManager.setFullScreen(false).catchError((Object _) {}));
     } else if ((!widget.feed || _fullscreen) &&
         (_mobile || _television && Platform.isAndroid)) {
       unawaited(
@@ -2993,8 +3491,17 @@ class PlayerScreenState extends State<PlayerScreen>
       },
       child: CallbackShortcuts(
         bindings: {
-          const SingleActivator(LogicalKeyboardKey.escape): _back,
+          const SingleActivator(LogicalKeyboardKey.escape): () {
+            if (_pictureInPictureVisible) {
+              unawaited(_restoreFromPictureInPicture());
+            } else {
+              _back();
+            }
+          },
           const SingleActivator(LogicalKeyboardKey.goBack): _back,
+          const SingleActivator(LogicalKeyboardKey.keyP): () {
+            unawaited(_togglePictureInPicture());
+          },
         },
         child: Focus(
           focusNode: _playerFocus,
@@ -3023,6 +3530,18 @@ class PlayerScreenState extends State<PlayerScreen>
                       overflow: TextOverflow.ellipsis,
                     ),
                     actions: [
+                      if (!widget.feed)
+                        IconButton(
+                          key: const ValueKey('appbar-cast-button'),
+                          tooltip: _castingActive ? '正在投屏' : '投屏',
+                          onPressed: _openCast,
+                          icon: Icon(
+                            _castingActive
+                                ? Icons.cast_connected_rounded
+                                : Icons.cast_rounded,
+                            color: _castingActive ? AppColors.hongguoRed : null,
+                          ),
+                        ),
                       IconButton(
                         tooltip: '旋转与全屏',
                         onPressed: _rotate,
@@ -3058,12 +3577,14 @@ class PlayerScreenState extends State<PlayerScreen>
                               SizedBox(
                                 width: desktop ? 340 : 220,
                                 child: PlayerDesktopPanelView(
+                                  compact: !desktop,
                                   episodes: _detail.episodes,
                                   currentIndex: _index,
                                   seriesEntries: _currentSeriesEntries,
                                   currentDramaId: _detail.drama.id,
                                   onSeasonSelected: _switchSeason,
                                   onSelectEpisode: (index) => _play(index),
+                                  onFullscreen: _rotate,
                                 ),
                               ),
                             ],
@@ -3179,6 +3700,24 @@ class PlayerScreenState extends State<PlayerScreen>
                         () => social.like(drama, like, !like.liked),
                       ),
                     ),
+              anchorName: creator?.name ?? '',
+              anchorFollowed: creator?.following == true,
+              onToggleFollowAnchor:
+                  creator == null ||
+                      creator.following == null ||
+                      social.busy(drama) ||
+                      (!creator.canFollow && creator.following != true)
+                  ? null
+                  : () => unawaited(
+                      saveUserChange(
+                        context,
+                        () => social.follow(
+                          drama,
+                          creator,
+                          creator.following != true,
+                        ),
+                      ),
+                    ),
               onOpenAnchorDetail: creator == null
                   ? null
                   : () => Navigator.of(context).push(
@@ -3270,6 +3809,18 @@ class PlayerScreenState extends State<PlayerScreen>
       pictureInPictureRequested: _pictureInPictureRequested,
       playerFocus: _playerFocus,
       videoPaneKey: _videoPaneKey,
+      backgroundAudio: _listeningMode,
+      onToggleBackgroundAudio: _toggleBackgroundAudio,
+      listeningMode: _listeningMode,
+      listeningOverlay: _listeningMode && !widget.feed
+          ? _buildListeningOverlay(context)
+          : null,
+      episodeTransition: widget.store.playbackPreferences.episodeTransition,
+      videoCaptureKey: _videoCaptureKey,
+      transitionSnapshot: _transitionSnapshot,
+      transitionSnapshotVisible: _transitionSnapshotVisible,
+      transitionDirection: _transitionDirection,
+      switchingSlowHint: _switchingSlowHint,
       allowOnlineFallback: widget.allowOnlineFallback,
       localOnly: widget.localOnly,
       isMediaIdNull: widget.mediaId == null,
@@ -3282,10 +3833,21 @@ class PlayerScreenState extends State<PlayerScreen>
       onSeekTo: _seekTo,
       onPlay: _play,
       onRotate: _rotate,
+      desktopFullscreen: _desktopFullscreen,
+      onDesktopFullscreen: _isDesktopWindowHost && !widget.feed && !_television
+          ? () => unawaited(_toggleDesktopFullscreen())
+          : null,
       onBack: _back,
       onRetry: _retry,
       onSwitchOnline: _switchOnline,
-      onSaveProgress: _saveProgress,
+      onSaveProgress: () async {
+        _interactions.hint('正在同步账号进度...');
+        await _saveProgress(flush: true);
+        if (_saveWarning == null) {
+          _interactions.hint('账号进度已成功同步');
+        }
+      },
+      onDismissSaveWarning: _dismissSaveWarning,
       onOpenPanel: _openPanel,
       onRoutes: _canSwitchRoutes ? _openRoutes : null,
       onComments: _detail.drama.source == 'hongguo' && _plan?.offline != true
@@ -3295,6 +3857,24 @@ class PlayerScreenState extends State<PlayerScreen>
       onDanmakuSettings: _openDanmakuSettings,
       onRetryDanmaku: _retryDanmakuFromControls,
       onPushToDevice: _pushToDevice,
+      onCast: widget.feed ? null : _openCast,
+      casting: _castingActive,
+      castOverlay: _castingActive
+          ? HawCastOverlay(
+              title:
+                  '${_detail.drama.title} · 第 ${_detail.episodes[_index].number} 集',
+              fullscreen: _showFullscreen,
+              onBack: _back,
+              onFullscreen: _rotate,
+              onSwitchDevice: _openCast,
+              onStopCast: _stopCast,
+              onEpisodes: () => _openPanel(PlayerMenuSection.episodes),
+              onPrevious: _index > 0 ? () => _play(_index - 1) : null,
+              onNext: _index + 1 < _detail.episodes.length
+                  ? () => _play(_index + 1)
+                  : null,
+            )
+          : null,
       onEnterPictureInPicture: _enterPictureInPicture,
       onRestorePictureInPicture: _restoreFromPictureInPicture,
       onTelevisionEpisodes: _televisionEpisodes,

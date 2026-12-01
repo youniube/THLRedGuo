@@ -7,9 +7,13 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
 import 'package:THLRedLook/core/bridge/core_bridge.dart';
+import 'package:THLRedLook/core/player/encrypted_playback.dart';
 import 'package:THLRedLook/core/store/local_store.dart';
 import 'package:THLRedLook/models/catalog/models.dart';
 import 'package:THLRedLook/utils/theme/app_colors.dart';
+import 'package:THLRedLook/views/downloads/offline_episodes_sheet.dart';
+import 'package:THLRedLook/views/downloads/offline_player_bottom_bar.dart';
+import 'package:THLRedLook/views/downloads/offline_player_top_bar.dart';
 
 class OfflinePlayerPage extends StatefulWidget {
   const OfflinePlayerPage({
@@ -36,7 +40,9 @@ class OfflinePlayerPage extends StatefulWidget {
 }
 
 class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
+  final EncryptedPlayback _encryptedPlayback = EncryptedPlayback();
   late int _currentIndex;
+  int _loadTicket = 0;
   Player? _player;
   VideoController? _video;
   StreamSubscription<bool>? _completedSub;
@@ -79,6 +85,7 @@ class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
   Future<void> _initPlayback() async {
     final player = _player;
     if (player == null) return;
+    final ticket = ++_loadTicket;
     final job = _currentJob;
     setState(() {
       _loading = true;
@@ -86,7 +93,10 @@ class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
     });
 
     try {
+      await _encryptedPlayback.cancel();
+      if (!mounted || ticket != _loadTicket) return;
       final plan = await widget.repository.localPlayback(widget.drama, job.episode);
+      if (!mounted || ticket != _loadTicket) return;
       if (plan == null || !plan.local || plan.url.isEmpty) {
         if (mounted) {
           setState(() {
@@ -97,13 +107,44 @@ class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
         return;
       }
 
+      var resolvedPlan = plan;
+      if (resolvedPlan.decryptionKey.isNotEmpty &&
+          (Platform.isAndroid || Platform.isIOS)) {
+        resolvedPlan = await _encryptedPlayback.prepare(resolvedPlan);
+        if (!mounted || ticket != _loadTicket) return;
+      }
+
+      final platform = player.platform;
+      if (platform is NativePlayer) {
+        await platform.setProperty(
+          'demuxer-lavf-o',
+          [
+            'seg_max_retry=3',
+            'strict=experimental',
+            'allowed_extensions=ALL',
+            'protocol_whitelist=[file,crypto,data]',
+            if (resolvedPlan.decryptionKey.isNotEmpty)
+              'decryption_key=${resolvedPlan.decryptionKey}',
+          ].join(','),
+        );
+      }
+
       final watched = widget.store.watched(widget.drama.id);
       final resumeMs = (watched != null && watched.episode == job.episode.number && !watched.finished)
           ? (watched.position * 1000).toInt()
           : 0;
 
-      await player.open(Media(plan.url));
-      if (resumeMs > 0 && mounted) {
+      await player.open(
+        Media(
+          resolvedPlan.url,
+          extras: {
+            if (resolvedPlan.decryptionKey.isNotEmpty)
+              'decryptionKey': resolvedPlan.decryptionKey,
+          },
+        ),
+      );
+      if (!mounted || ticket != _loadTicket) return;
+      if (resumeMs > 0) {
         await player.seek(Duration(milliseconds: resumeMs));
       }
 
@@ -135,11 +176,7 @@ class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
         }
       });
 
-      if (mounted) {
-        setState(() {
-          _loading = false;
-        });
-      }
+      if (mounted) setState(() => _loading = false);
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -152,9 +189,7 @@ class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
 
   void _switchEpisode(int index) {
     if (index < 0 || index >= widget.completedJobs.length) return;
-    setState(() {
-      _currentIndex = index;
-    });
+    setState(() => _currentIndex = index);
     _initPlayback();
   }
 
@@ -168,9 +203,7 @@ class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
   }
 
   void _toggleControls() {
-    setState(() {
-      _controlsVisible = !_controlsVisible;
-    });
+    setState(() => _controlsVisible = !_controlsVisible);
     if (_controlsVisible) {
       _startHideControlsTimer();
     } else {
@@ -179,9 +212,7 @@ class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
   }
 
   void _toggleFullScreen() {
-    setState(() {
-      _isFullScreen = !_isFullScreen;
-    });
+    setState(() => _isFullScreen = !_isFullScreen);
     if (_isFullScreen) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     } else {
@@ -189,99 +220,23 @@ class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
     }
   }
 
-  void _showOfflineEpisodesSheet() {
+  void _showOfflineEpisodes() {
     _startHideControlsTimer();
-    showModalBottomSheet<void>(
+    OfflineEpisodesSheet.show(
       context: context,
-      backgroundColor: AppColors.darkSurface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
-      builder: (context) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text(
-                    '离线已下载集数',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  IconButton(
-                    onPressed: () => Navigator.pop(context),
-                    icon: const Icon(Icons.close_rounded, color: Colors.white70),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              SizedBox(
-                height: 180,
-                child: GridView.builder(
-                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 5,
-                    mainAxisSpacing: 8,
-                    crossAxisSpacing: 8,
-                    childAspectRatio: 1.4,
-                  ),
-                  itemCount: widget.completedJobs.length,
-                  itemBuilder: (context, index) {
-                    final isCurrent = index == _currentIndex;
-                    final job = widget.completedJobs[index];
-                    return InkWell(
-                      onTap: () {
-                        Navigator.pop(context);
-                        _switchEpisode(index);
-                      },
-                      borderRadius: BorderRadius.circular(8),
-                      child: Container(
-                        decoration: BoxDecoration(
-                          color: isCurrent
-                              ? AppColors.hongguoRed
-                              : const Color(0xFF2B2F3D),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        alignment: Alignment.center,
-                        child: Text(
-                          '${job.episode.number}',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontWeight: isCurrent ? FontWeight.bold : FontWeight.normal,
-                          ),
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
+      completedJobs: widget.completedJobs,
+      currentIndex: _currentIndex,
+      onSelectEpisode: _switchEpisode,
     );
-  }
-
-  String _formatDuration(Duration d) {
-    final minutes = d.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final seconds = d.inSeconds.remainder(60).toString().padLeft(2, '0');
-    if (d.inHours > 0) {
-      return '${d.inHours}:$minutes:$seconds';
-    }
-    return '$minutes:$seconds';
   }
 
   @override
   void dispose() {
+    _loadTicket++;
     _hideControlsTimer?.cancel();
     _completedSub?.cancel();
     _positionSub?.cancel();
+    unawaited(_encryptedPlayback.close());
     if (_isFullScreen) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     }
@@ -289,87 +244,32 @@ class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
     super.dispose();
   }
 
-  Widget _buildTopBar(BuildContext context) {
-    return Positioned(
-      top: 0,
-      left: 0,
-      right: 0,
-      child: Container(
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [Color(0xCC000000), Color(0x00000000)],
-          ),
-        ),
-        child: SafeArea(
-          bottom: false,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            child: Row(
-              children: [
-                IconButton(
-                  key: const ValueKey('offline-player-back'),
-                  icon: const Icon(Icons.arrow_back_ios_new_rounded, color: Colors.white),
-                  onPressed: () => Navigator.of(context).maybePop(),
-                ),
-                const SizedBox(width: 4),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        widget.drama.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      Text(
-                        '第 ${_currentJob.episode.number} 集 · 本地离线播放',
-                        style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: const Color(0x33FFFFFF),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: const Text(
-                    '离线无网络',
-                    style: TextStyle(
-                      color: Colors.white70,
-                      fontSize: 11,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _buildBottomBar(BuildContext context) {
     final player = _player;
     if (player == null) {
-      return _buildBottomBarContent(
-        context,
+      return OfflinePlayerBottomBar(
         currentPos: Duration.zero,
         totalDur: Duration.zero,
         isPlaying: false,
+        isSeeking: _isSeeking,
+        seekPositionMs: _seekPositionMs,
+        isFullScreen: _isFullScreen,
+        episodeCount: widget.completedJobs.length,
+        onSeekStart: () {
+          _isSeeking = true;
+          _hideControlsTimer?.cancel();
+        },
+        onSeekChanged: (val) => setState(() => _seekPositionMs = val),
+        onSeekEnd: (val) {
+          player?.seek(Duration(milliseconds: val.toInt()));
+          _isSeeking = false;
+          _startHideControlsTimer();
+        },
+        onPlayPause: () {},
+        onReplay10: () {},
+        onForward10: () {},
+        onShowEpisodes: _showOfflineEpisodes,
+        onToggleFullScreen: _toggleFullScreen,
       );
     }
 
@@ -385,167 +285,46 @@ class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
               stream: player.stream.playing,
               builder: (context, playingSnap) {
                 final isPlaying = playingSnap.data ?? player.state.playing;
-                return _buildBottomBarContent(
-                  context,
+                return OfflinePlayerBottomBar(
                   currentPos: currentPos,
                   totalDur: totalDur,
                   isPlaying: isPlaying,
+                  isSeeking: _isSeeking,
+                  seekPositionMs: _seekPositionMs,
+                  isFullScreen: _isFullScreen,
+                  episodeCount: widget.completedJobs.length,
+                  onSeekStart: () {
+                    _isSeeking = true;
+                    _hideControlsTimer?.cancel();
+                  },
+                  onSeekChanged: (val) => setState(() => _seekPositionMs = val),
+                  onSeekEnd: (val) {
+                    player.seek(Duration(milliseconds: val.toInt()));
+                    _isSeeking = false;
+                    _startHideControlsTimer();
+                  },
+                  onPlayPause: () {
+                    player.playOrPause();
+                    _startHideControlsTimer();
+                  },
+                  onReplay10: () {
+                    final target = player.state.position - const Duration(seconds: 10);
+                    player.seek(target < Duration.zero ? Duration.zero : target);
+                    _startHideControlsTimer();
+                  },
+                  onForward10: () {
+                    final target = player.state.position + const Duration(seconds: 10);
+                    player.seek(target > player.state.duration ? player.state.duration : target);
+                    _startHideControlsTimer();
+                  },
+                  onShowEpisodes: _showOfflineEpisodes,
+                  onToggleFullScreen: _toggleFullScreen,
                 );
               },
             );
           },
         );
       },
-    );
-  }
-
-  Widget _buildBottomBarContent(
-    BuildContext context, {
-    required Duration currentPos,
-    required Duration totalDur,
-    required bool isPlaying,
-  }) {
-    final player = _player;
-    final totalMs = totalDur.inMilliseconds.toDouble();
-    final currentMs = _isSeeking
-        ? _seekPositionMs
-        : currentPos.inMilliseconds.toDouble().clamp(0.0, totalMs > 0 ? totalMs : 0.0);
-
-    return Positioned(
-      bottom: 0,
-      left: 0,
-      right: 0,
-      child: Container(
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.bottomCenter,
-            end: Alignment.topCenter,
-            colors: [Color(0xCC000000), Color(0x00000000)],
-          ),
-        ),
-        child: SafeArea(
-          top: false,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: Row(
-                  children: [
-                    Text(
-                      _formatDuration(Duration(milliseconds: currentMs.toInt())),
-                      style: const TextStyle(color: Colors.white70, fontSize: 12),
-                    ),
-                    Expanded(
-                      child: SliderTheme(
-                        data: SliderTheme.of(context).copyWith(
-                          activeTrackColor: AppColors.hongguoRed,
-                          inactiveTrackColor: Colors.white24,
-                          thumbColor: AppColors.hongguoRed,
-                          trackHeight: 2.5,
-                          thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
-                        ),
-                        child: Slider(
-                          value: totalMs > 0 ? currentMs.clamp(0.0, totalMs) : 0.0,
-                          min: 0.0,
-                          max: totalMs > 0 ? totalMs : 1.0,
-                          onChangeStart: (_) {
-                            _isSeeking = true;
-                            _hideControlsTimer?.cancel();
-                          },
-                          onChanged: (val) {
-                            setState(() {
-                              _seekPositionMs = val;
-                            });
-                          },
-                          onChangeEnd: (val) {
-                            player?.seek(Duration(milliseconds: val.toInt()));
-                            _isSeeking = false;
-                            _startHideControlsTimer();
-                          },
-                        ),
-                      ),
-                    ),
-                    Text(
-                      _formatDuration(totalDur),
-                      style: const TextStyle(color: Colors.white70, fontSize: 12),
-                    ),
-                  ],
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Row(
-                      children: [
-                        IconButton(
-                          icon: Icon(
-                            isPlaying
-                                ? Icons.pause_rounded
-                                : Icons.play_arrow_rounded,
-                            color: Colors.white,
-                            size: 32,
-                          ),
-                          onPressed: () {
-                            player?.playOrPause();
-                            _startHideControlsTimer();
-                          },
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.replay_10_rounded, color: Colors.white),
-                          tooltip: '后退 10 秒',
-                          onPressed: () {
-                            if (player == null) return;
-                            final target = player.state.position - const Duration(seconds: 10);
-                            player.seek(target < Duration.zero ? Duration.zero : target);
-                            _startHideControlsTimer();
-                          },
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.forward_10_rounded, color: Colors.white),
-                          tooltip: '快进 10 秒',
-                          onPressed: () {
-                            if (player == null) return;
-                            final target = player.state.position + const Duration(seconds: 10);
-                            player.seek(target > player.state.duration ? player.state.duration : target);
-                            _startHideControlsTimer();
-                          },
-                        ),
-                      ],
-                    ),
-                    Row(
-                      children: [
-                        if (widget.completedJobs.length > 1)
-                          TextButton.icon(
-                            key: const ValueKey('offline-episodes-btn'),
-                            onPressed: _showOfflineEpisodesSheet,
-                            icon: const Icon(Icons.video_library_outlined, color: Colors.white, size: 18),
-                            label: Text(
-                              '选集 (${widget.completedJobs.length})',
-                              style: const TextStyle(color: Colors.white),
-                            ),
-                          ),
-                        IconButton(
-                          icon: Icon(
-                            _isFullScreen
-                                ? Icons.fullscreen_exit_rounded
-                                : Icons.fullscreen_rounded,
-                            color: Colors.white,
-                          ),
-                          tooltip: _isFullScreen ? '退出全屏' : '全屏',
-                          onPressed: _toggleFullScreen,
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
     );
   }
 
@@ -558,7 +337,11 @@ class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            _buildTopBar(context),
+            OfflinePlayerTopBar(
+              drama: widget.drama,
+              episodeNumber: _currentJob.episode.number,
+              onBack: () => Navigator.of(context).maybePop(),
+            ),
             _buildBottomBar(context),
           ],
         ),
@@ -570,8 +353,12 @@ class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
   Widget build(BuildContext context) {
     if (widget.videoBuilder != null) {
       return Scaffold(
-        backgroundColor: Colors.black,
-        body: widget.videoBuilder!(context, _buildControls(context)),
+        backgroundColor: AppColors.black,
+        body: GestureDetector(
+          onTap: _toggleControls,
+          behavior: HitTestBehavior.opaque,
+          child: widget.videoBuilder!(context, _buildControls(context)),
+        ),
       );
     }
 
@@ -579,7 +366,7 @@ class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
     final video = _video!;
 
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: AppColors.black,
       body: AnnotatedRegion<SystemUiOverlayStyle>(
         value: SystemUiOverlayStyle.light,
         child: GestureDetector(
@@ -597,11 +384,11 @@ class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                const Icon(Icons.error_outline_rounded, color: Colors.white54, size: 48),
+                                const Icon(Icons.error_outline_rounded, color: AppColors.white54, size: 48),
                                 const SizedBox(height: 12),
                                 Text(
                                   _loadError!,
-                                  style: const TextStyle(color: Colors.white70),
+                                  style: const TextStyle(color: AppColors.white70),
                                   textAlign: TextAlign.center,
                                 ),
                                 const SizedBox(height: 16),
@@ -626,7 +413,7 @@ class _OfflinePlayerPageState extends State<OfflinePlayerPage> {
                     return Center(
                       child: IconButton(
                         iconSize: 64,
-                        color: Colors.white70,
+                        color: AppColors.white70,
                         icon: const Icon(Icons.play_circle_fill_rounded),
                         onPressed: () {
                           player.play();

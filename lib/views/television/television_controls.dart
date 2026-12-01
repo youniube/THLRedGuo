@@ -4,17 +4,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 
-import 'package:THLRedLook/models/catalog/models.dart';
-import 'package:THLRedLook/core/player/playback_preferences.dart';
-import 'package:THLRedLook/core/player/playback_engine.dart';
 import 'package:THLRedLook/core/player/playback_diagnostics.dart';
 import 'package:THLRedLook/core/enhancement/video_enhancement.dart';
-import 'package:THLRedLook/core/enhancement/video_enhancement_preferences.dart';
-import 'package:THLRedLook/core/enhancement/video_enhancement_settings.dart';
 import 'package:THLRedLook/views/remote/remote_widgets.dart';
 import 'package:THLRedLook/views/common/widgets.dart';
 import 'package:THLRedLook/utils/diary/diary_service.dart';
 import 'package:THLRedLook/utils/theme/app_colors.dart';
+
+export 'television_episode_dialog.dart';
+export 'television_settings_dialog.dart';
 
 class TelevisionControls extends StatefulWidget {
   const TelevisionControls({
@@ -64,6 +62,8 @@ class _TelevisionControlsState extends State<TelevisionControls> {
   final _subscriptions = <StreamSubscription<dynamic>>[];
   Timer? _hideTimer;
   Timer? _seekTimer;
+  Timer? _hudTimer;
+  String? _hudMessage;
   bool _visible = true;
   bool _panelOpen = false;
   bool _seekHint = false;
@@ -91,13 +91,13 @@ class _TelevisionControlsState extends State<TelevisionControls> {
         if (!mounted || !widget.enabled || _panelOpen) return;
         if (playing) {
           _scheduleHide();
-        } else if (widget.showOnPlaybackReady) {
+        } else if (widget.showOnPlaybackReady && _visible) {
           _show();
         }
       }),
     );
     if (widget.enabled) {
-      if (widget.showOnPlaybackReady || !widget.player.state.playing) {
+      if (widget.showOnPlaybackReady) {
         _show();
       } else {
         _visible = false;
@@ -110,7 +110,7 @@ class _TelevisionControlsState extends State<TelevisionControls> {
   void didUpdateWidget(covariant TelevisionControls oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.enabled && !oldWidget.enabled) {
-      if (widget.showOnPlaybackReady || !widget.player.state.playing) {
+      if (widget.showOnPlaybackReady) {
         _show();
       } else {
         setState(() => _visible = false);
@@ -164,6 +164,14 @@ class _TelevisionControlsState extends State<TelevisionControls> {
       if (mounted) setState(() => _seekHint = false);
     });
     _scheduleHide();
+  }
+
+  void _showHud(String message) {
+    _hudTimer?.cancel();
+    setState(() => _hudMessage = message);
+    _hudTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (mounted) setState(() => _hudMessage = null);
+    });
   }
 
   Future<void> _openPanel(
@@ -222,13 +230,32 @@ class _TelevisionControlsState extends State<TelevisionControls> {
         key == LogicalKeyboardKey.arrowRight) {
       _seek(10);
     } else if ((!_visible || _surface.hasPrimaryFocus) &&
+        (key == LogicalKeyboardKey.arrowUp ||
+            key == LogicalKeyboardKey.arrowDown)) {
+      if (event is KeyDownEvent) {
+        if (key == LogicalKeyboardKey.arrowUp) {
+          if (widget.onPrevious != null) {
+            widget.onPrevious!();
+            _showHud('上一集');
+          } else {
+            _showHud('已是第一集');
+          }
+        } else {
+          if (widget.onNext != null) {
+            widget.onNext!();
+            _showHud('下一集');
+          } else {
+            _showHud('已是最后一集');
+          }
+        }
+      }
+    } else if ((!_visible || _surface.hasPrimaryFocus) &&
         [
-          LogicalKeyboardKey.arrowUp,
-          LogicalKeyboardKey.arrowDown,
           LogicalKeyboardKey.select,
           LogicalKeyboardKey.enter,
           LogicalKeyboardKey.numpadEnter,
           LogicalKeyboardKey.gameButtonA,
+          LogicalKeyboardKey.contextMenu,
         ].contains(key)) {
       _show();
     } else {
@@ -241,6 +268,7 @@ class _TelevisionControlsState extends State<TelevisionControls> {
   void dispose() {
     _hideTimer?.cancel();
     _seekTimer?.cancel();
+    _hudTimer?.cancel();
     for (final subscription in _subscriptions) {
       subscription.cancel();
     }
@@ -276,7 +304,7 @@ class _TelevisionControlsState extends State<TelevisionControls> {
             children: [
               if (state.buffering && widget.enabled)
                 const Center(child: CircularProgressIndicator()),
-              if (_seekHint && !_visible)
+              if ((_seekHint || _hudMessage != null) && !_visible)
                 Center(
                   child: DecoratedBox(
                     decoration: BoxDecoration(
@@ -284,10 +312,18 @@ class _TelevisionControlsState extends State<TelevisionControls> {
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Padding(
-                      padding: const EdgeInsets.all(20),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 24,
+                        vertical: 14,
+                      ),
                       child: Text(
-                        '${formatPosition(position)} / ${formatPosition(duration)}',
-                        style: const TextStyle(fontSize: 26),
+                        _hudMessage ??
+                            '${formatPosition(position)} / ${formatPosition(duration)}',
+                        style: const TextStyle(
+                          fontSize: 22,
+                          color: Colors.white,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
                   ),
@@ -303,7 +339,7 @@ class _TelevisionControlsState extends State<TelevisionControls> {
                         AppColors.transparent,
                         AppColors.playerMaskBottom,
                       ],
-                      stops: [0.0, 0.4, 1.0],
+                      stops: const [0.0, 0.4, 1.0],
                     ),
                   ),
                 ),
@@ -492,7 +528,7 @@ class _TelevisionControlsState extends State<TelevisionControls> {
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        '控制条隐藏后：左右快进 10 秒，上下或确认键显示控制条',
+                        '控制条隐藏时：上/下键切集，左/右键快退快进，确认键呼出控制条',
                         style: TextStyle(
                           fontSize: 13,
                           color: AppColors.whiteWithAlpha(0.7),
@@ -508,309 +544,4 @@ class _TelevisionControlsState extends State<TelevisionControls> {
       ),
     );
   }
-}
-
-class TelevisionEpisodeDialog extends StatelessWidget {
-  const TelevisionEpisodeDialog({
-    super.key,
-    required this.episodes,
-    required this.currentIndex,
-  });
-  final List<Episode> episodes;
-  final int currentIndex;
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: Text('选集 · 共 ${episodes.length} 集'),
-    content: SizedBox(
-      width: 700,
-      height: MediaQuery.sizeOf(context).height * .55,
-      child: LayoutBuilder(
-        builder: (context, constraints) => RemoteGrid(
-          itemKeys: episodes.map((episode) => '${episode.number}').toList(),
-          columns: ((constraints.maxWidth - 12) / 96).floor().clamp(1, 8),
-          itemExtent: 64,
-          initialIndex: currentIndex,
-          autofocus: true,
-          padding: const EdgeInsets.all(6),
-          itemBuilder: (_, index, node, onFocus) => RemoteEpisodeButton(
-            key: ValueKey('tv-select-episode-${episodes[index].number}'),
-            number: episodes[index].number,
-            vip: episodes[index].vip,
-            current: index == currentIndex,
-            focusNode: node,
-            onFocus: onFocus,
-            onPressed: () => Navigator.pop(context, index),
-          ),
-        ),
-      ),
-    ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('返回播放'),
-      ),
-    ],
-  );
-}
-
-class TelevisionPlaybackSetting {
-  const TelevisionPlaybackSetting({
-    this.speed,
-    this.engine,
-    this.quality,
-    this.autoAdvance,
-    this.danmaku,
-    this.preload,
-    this.enhancement,
-  });
-  final double? speed;
-  final PlaybackEngine? engine;
-  final int? quality;
-  final bool? autoAdvance;
-  final bool? danmaku;
-  final bool? preload;
-  final VideoEnhancementPreferences? enhancement;
-}
-
-class TelevisionSettingsDialog extends StatelessWidget {
-  const TelevisionSettingsDialog({
-    super.key,
-    required this.speed,
-    required this.quality,
-    required this.qualities,
-    required this.favorite,
-    required this.onFavorite,
-    this.actualQuality = 0,
-    this.autoAdvance = true,
-    this.danmaku = true,
-    this.showDanmaku = false,
-    this.danmakuStatus = '',
-    this.onRetryDanmaku,
-    this.preload = true,
-    this.preloadStatus = '',
-    this.enhancement,
-    this.onCompareEnhancement,
-    this.engine = PlaybackEngine.automatic,
-    this.currentEngine = '',
-  });
-  final double speed;
-  final PlaybackEngine engine;
-  final String currentEngine;
-  final int quality;
-  final List<int> qualities;
-  final int actualQuality;
-  final bool favorite;
-  final VoidCallback onFavorite;
-  final bool autoAdvance;
-  final bool danmaku;
-  final bool showDanmaku;
-  final String danmakuStatus;
-  final VoidCallback? onRetryDanmaku;
-  final bool preload;
-  final String preloadStatus;
-  final VideoEnhancementController? enhancement;
-  final VoidCallback? onCompareEnhancement;
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: const Text('播放设置'),
-    content: SizedBox(
-      width: 640,
-      child: SingleChildScrollView(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text('播放内核', style: TextStyle(fontSize: 18)),
-            const SizedBox(height: 8),
-            if (supportsSystemPlaybackEngine) ...[
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final value in availablePlaybackEngines)
-                    RemoteButton(
-                      key: ValueKey('tv-engine-${value.name}'),
-                      label: value.label,
-                      autofocus: value == engine,
-                      selected: value == engine,
-                      onPressed: () => Navigator.pop(
-                        context,
-                        TelevisionPlaybackSetting(engine: value),
-                      ),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Text(engine.description, style: const TextStyle(fontSize: 14)),
-            ] else
-              const Text('MPV（当前平台固定使用）'),
-            if (currentEngine.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Text('当前内核：$currentEngine'),
-            ],
-            const SizedBox(height: 20),
-            const Text('倍速', style: TextStyle(fontSize: 18)),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final value in playbackSpeeds)
-                  RemoteButton(
-                    key: ValueKey('tv-speed-$value'),
-                    label: '${value}x',
-                    autofocus: !supportsSystemPlaybackEngine && value == speed,
-                    selected: value == speed,
-                    onPressed: () => Navigator.pop(
-                      context,
-                      TelevisionPlaybackSetting(speed: value),
-                    ),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 20),
-            Row(
-              children: [
-                const Text('清晰度', style: TextStyle(fontSize: 18)),
-                const SizedBox(width: 12),
-                if (quality > 0 &&
-                    !qualities.contains(quality) &&
-                    actualQuality > 0)
-                  Text(
-                    '当前集未提供 ${quality}P，已自动匹配 ${actualQuality}P',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: AppColors.whiteWithAlpha(0.6),
-                    ),
-                  )
-                else if (actualQuality > 0 && actualQuality != quality)
-                  Text(
-                    '当前播放：${actualQuality}P',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: AppColors.whiteWithAlpha(0.6),
-                    ),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                RemoteButton(
-                  key: const ValueKey('tv-quality-0'),
-                  label: '自动（优先高清）',
-                  selected: quality == 0,
-                  onPressed: () => Navigator.pop(
-                    context,
-                    const TelevisionPlaybackSetting(quality: 0),
-                  ),
-                ),
-                for (final value
-                    in qualities.where((value) => value > 0).toSet())
-                  RemoteButton(
-                    key: ValueKey('tv-quality-$value'),
-                    label: value == quality
-                        ? '${value}P'
-                        : (value == actualQuality &&
-                                  quality > 0 &&
-                                  !qualities.contains(quality)
-                              ? '${value}P (当前匹配)'
-                              : '${value}P'),
-                    selected:
-                        value == quality ||
-                        (quality > 0 &&
-                            !qualities.contains(quality) &&
-                            value == actualQuality),
-                    onPressed: () => Navigator.pop(
-                      context,
-                      TelevisionPlaybackSetting(quality: value),
-                    ),
-                  ),
-                if (quality > 0 && !qualities.contains(quality))
-                  RemoteButton(
-                    key: ValueKey('tv-quality-$quality'),
-                    label: '${quality}P (偏好锁定)',
-                    selected: true,
-                    onPressed: () => Navigator.pop(
-                      context,
-                      TelevisionPlaybackSetting(quality: quality),
-                    ),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 20),
-            if (enhancement != null)
-              VideoEnhancementSettings(
-                controller: enhancement!,
-                television: true,
-                onChanged: (value) => Navigator.pop(
-                  context,
-                  TelevisionPlaybackSetting(enhancement: value),
-                ),
-                onCompare: onCompareEnhancement ?? () {},
-              ),
-            if (showDanmaku) ...[
-              RemoteButton(
-                key: const ValueKey('tv-danmaku-enabled'),
-                label: danmaku ? '弹幕：开' : '弹幕：关',
-                onPressed: () => Navigator.pop(
-                  context,
-                  TelevisionPlaybackSetting(danmaku: !danmaku),
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(danmakuStatus, style: const TextStyle(fontSize: 14)),
-              if (onRetryDanmaku != null)
-                RemoteButton(
-                  key: const ValueKey('tv-danmaku-retry'),
-                  label: '重试弹幕',
-                  onPressed: onRetryDanmaku,
-                ),
-              const SizedBox(height: 20),
-            ],
-            RemoteButton(
-              key: const ValueKey('tv-auto-advance'),
-              label: autoAdvance ? '自动连播：开' : '自动连播：关',
-              onPressed: () => Navigator.pop(
-                context,
-                TelevisionPlaybackSetting(autoAdvance: !autoAdvance),
-              ),
-            ),
-            const SizedBox(height: 16),
-            RemoteButton(
-              key: const ValueKey('tv-preload-enabled'),
-              label: preload ? '下一集预加载：开' : '下一集预加载：关',
-              onPressed: () => Navigator.pop(
-                context,
-                TelevisionPlaybackSetting(preload: !preload),
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(preloadStatus, style: const TextStyle(fontSize: 14)),
-            const SizedBox(height: 20),
-            RemoteButton(
-              label: favorite ? '取消追剧' : '加入追剧',
-              icon: favorite
-                  ? Icons.bookmark_rounded
-                  : Icons.bookmark_border_rounded,
-              onPressed: () {
-                onFavorite();
-                Navigator.pop(context);
-              },
-            ),
-          ],
-        ),
-      ),
-    ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('返回播放'),
-      ),
-    ],
-  );
 }

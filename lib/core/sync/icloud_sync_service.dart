@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:THLRedLook/core/sync/icloud_payload_codec.dart';
 import 'package:THLRedLook/core/store/local_store.dart';
 import 'package:THLRedLook/models/catalog/models.dart';
 import 'package:THLRedLook/core/store/follow_state.dart';
@@ -12,10 +13,9 @@ import 'package:THLRedLook/core/player/playback_preferences.dart';
 
 /// 跨苹果生态 (iOS / macOS / tvOS) 原生 iCloud 键值同步服务
 class ICloudSyncService extends ChangeNotifier with WidgetsBindingObserver {
-  ICloudSyncService._() : _channel = const MethodChannel('duanju/icloud');
-  @visibleForTesting
-  ICloudSyncService.testing(this._channel);
-  static final ICloudSyncService instance = ICloudSyncService._();
+  ICloudSyncService({MethodChannel? channel})
+      : _channel = channel ?? const MethodChannel('duanju/icloud');
+  static final ICloudSyncService instance = ICloudSyncService();
 
   final MethodChannel _channel;
 
@@ -33,6 +33,11 @@ class ICloudSyncService extends ChangeNotifier with WidgetsBindingObserver {
   int _syncGeneration = 0;
   DateTime? _lastSyncDate;
   String _lastStatusMessage = '未开启';
+  String _syncMode = 'unknown';
+  bool _canPickDriveFolder = false;
+  bool _driveAuthorized = false;
+  String? _drivePath;
+  String? _unavailableReason;
   Timer? _debounceTimer;
   LocalStore? _store;
 
@@ -44,6 +49,12 @@ class ICloudSyncService extends ChangeNotifier with WidgetsBindingObserver {
   bool get isSyncing => _isSyncing;
   DateTime? get lastSyncDate => _lastSyncDate;
   String get lastStatusMessage => _lastStatusMessage;
+  String get syncMode => _syncMode;
+  bool get canPickDriveFolder => _canPickDriveFolder;
+  bool get driveAuthorized => _driveAuthorized;
+  String? get drivePath => _drivePath;
+  String? get unavailableReason => _unavailableReason;
+  bool get needsDriveFolder => _syncMode == 'needs_drive_folder';
 
   bool isSyncEnabled(SharedPreferences prefs) =>
       prefs.getBool(prefSyncEnabled) ?? false;
@@ -80,6 +91,69 @@ class ICloudSyncService extends ChangeNotifier with WidgetsBindingObserver {
       Future.delayed(const Duration(milliseconds: 800), () {
         syncWithCloud(store);
       });
+    } else {
+      unawaited(refreshCapabilities());
+    }
+  }
+
+  void _applyCapabilities(Map<String, dynamic>? caps) {
+    if (caps == null) return;
+    _syncMode = caps['mode'] as String? ?? 'unknown';
+    _canPickDriveFolder = caps['canPickDriveFolder'] == true;
+    _driveAuthorized = caps['driveAuthorized'] == true;
+    _drivePath = caps['drivePath'] as String?;
+    _unavailableReason = caps['reason'] as String?;
+  }
+
+  Future<void> refreshCapabilities({bool notify = true}) async {
+    if (!isSupported) return;
+    try {
+      final caps = await _channel.invokeMapMethod<String, dynamic>(
+        'getCapabilities',
+      );
+      _applyCapabilities(caps);
+      if (notify) notifyListeners();
+    } catch (_) {
+      // 忽略不支持诊断查询的旧通道或测试桩
+    }
+  }
+
+  Future<bool> pickDriveFolder(LocalStore store) async {
+    if (!isSupported) return false;
+    try {
+      final caps = await _channel.invokeMapMethod<String, dynamic>(
+        'pickICloudDriveFolder',
+      );
+      if (caps == null) return false;
+      _applyCapabilities(caps);
+      if (!isSyncEnabled(store.preferences)) {
+        await store.preferences.setBool(prefSyncEnabled, true);
+      }
+      _lastStatusMessage = '已授权同步目录，正在同步...';
+      notifyListeners();
+      await syncWithCloud(store);
+      return true;
+    } catch (e) {
+      debugPrint('选择 iCloud 云盘同步目录失败: $e');
+      _lastStatusMessage = '选择 iCloud 云盘目录失败，请重试';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<void> clearDriveFolder(LocalStore store) async {
+    if (!isSupported) return;
+    try {
+      final caps = await _channel.invokeMapMethod<String, dynamic>(
+        'clearICloudDriveFolder',
+      );
+      _applyCapabilities(caps);
+      notifyListeners();
+      if (isSyncEnabled(store.preferences)) {
+        await syncWithCloud(store);
+      }
+    } catch (e) {
+      debugPrint('清除 iCloud 云盘同步目录失败: $e');
     }
   }
 
@@ -125,37 +199,29 @@ class ICloudSyncService extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
 
     try {
+      await refreshCapabilities(notify: false);
+      if (_syncMode == 'needs_drive_folder') {
+        _lastStatusMessage = '同步失败：请先授权 iCloud 云盘同步目录';
+        return;
+      }
       final available = await _channel.invokeMethod<bool>('synchronize');
       if (available != true) {
-        throw StateError('iCloud 暂不可用');
+        final reason = _unavailableReason;
+        throw StateError(
+          reason != null && reason.isNotEmpty ? reason : 'iCloud 暂不可用',
+        );
       }
 
       // 1. 获取远端观看记录 (History)
       final historyRaw = await _channel.invokeMethod<String>('getString', {
         'key': keyHistory,
       });
-      final List<WatchEntry> remoteHistory = [];
-      var historySkipped = false;
-      if (historyRaw != null && historyRaw.isNotEmpty) {
-        try {
-          final list = jsonDecode(historyRaw) as List;
-          for (final item in list) {
-            try {
-              remoteHistory.add(
-                WatchEntry.fromJson(Map<String, dynamic>.from(item as Map)),
-              );
-            } catch (_) {
-              historySkipped = true;
-            }
-          }
-          if (remoteHistory.length > maxHistoryCount) {
-            remoteHistory.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-            remoteHistory.removeRange(maxHistoryCount, remoteHistory.length);
-          }
-        } catch (e) {
-          rethrow;
-        }
-      }
+      final decodedHistoryResult = ICloudPayloadCodec.decodeHistory(
+        historyRaw,
+        maxHistoryCount,
+      );
+      final remoteHistory = decodedHistoryResult.history;
+      final historySkipped = decodedHistoryResult.skipped;
 
       // 2. 获取远端追剧信息 (Follows)
       final followsRaw = await _channel.invokeMethod<String>('getString', {
@@ -165,79 +231,13 @@ class ICloudSyncService extends ChangeNotifier with WidgetsBindingObserver {
       final List<Drama> remoteDramas = [];
       final Map<String, int> remoteDeletedFollows = {};
       final Map<String, int> remoteDeletedHistory = {};
-      var dramasSkipped = false;
-      if (followsRaw != null && followsRaw.isNotEmpty) {
-        try {
-          final map = jsonDecode(followsRaw) as Map<String, dynamic>;
-          if (map['follows'] is Map) {
-            final fMap = map['follows'] as Map;
-            for (final entry in fMap.entries) {
-              final key = entry.key.toString();
-              if (entry.value is String) {
-                final statusStr = (entry.value as String).toLowerCase();
-                FollowStatus status;
-                if (statusStr == 'watching') {
-                  status = FollowStatus.watching;
-                } else if (statusStr == 'watched' ||
-                    statusStr == 'finished' ||
-                    statusStr == 'completed') {
-                  status = FollowStatus.watched;
-                } else {
-                  status = FollowStatus.planned;
-                }
-                remoteFollows[key] = FollowState(status: status);
-              } else if (entry.value is Map) {
-                try {
-                  remoteFollows[key] = FollowState.fromJson(
-                    Map<String, dynamic>.from(entry.value as Map),
-                  );
-                } catch (_) {}
-              }
-            }
-          }
-          if (map['dramas'] is List) {
-            for (final d in map['dramas'] as List) {
-              try {
-                remoteDramas.add(
-                  Drama.fromJson(Map<String, dynamic>.from(d as Map)),
-                );
-              } catch (_) {
-                dramasSkipped = true;
-              }
-            }
-          }
-          final rawDelFollows = map['deletedFollows'] ?? map['deleted'];
-          if (rawDelFollows is Map) {
-            for (final entry in rawDelFollows.entries) {
-              final ts = entry.value is int
-                  ? entry.value as int
-                  : int.tryParse(entry.value.toString()) ?? 0;
-              if (ts > 0) remoteDeletedFollows[entry.key.toString()] = ts;
-            }
-          } else if (rawDelFollows is List) {
-            final now = DateTime.now().millisecondsSinceEpoch;
-            for (final item in rawDelFollows) {
-              if (item != null) remoteDeletedFollows[item.toString()] = now;
-            }
-          }
-          final rawDelHistory = map['deletedHistory'];
-          if (rawDelHistory is Map) {
-            for (final entry in rawDelHistory.entries) {
-              final ts = entry.value is int
-                  ? entry.value as int
-                  : int.tryParse(entry.value.toString()) ?? 0;
-              if (ts > 0) remoteDeletedHistory[entry.key.toString()] = ts;
-            }
-          } else if (rawDelHistory is List) {
-            final now = DateTime.now().millisecondsSinceEpoch;
-            for (final item in rawDelHistory) {
-              if (item != null) remoteDeletedHistory[item.toString()] = now;
-            }
-          }
-        } catch (e) {
-          rethrow;
-        }
-      }
+      final dramasSkipped = ICloudPayloadCodec.decodeFollows(
+        followsRaw,
+        outFollows: remoteFollows,
+        outDramas: remoteDramas,
+        outDeletedFollows: remoteDeletedFollows,
+        outDeletedHistory: remoteDeletedHistory,
+      );
 
       // 3. 获取远端配置项 (Settings)
       final settingsRaw = await _channel.invokeMethod<String>('getString', {
@@ -491,7 +491,12 @@ class ICloudSyncService extends ChangeNotifier with WidgetsBindingObserver {
           : '已合并 ($syncedHistoryCount条历史记录, ${mergedFavorites.length}部追剧)，等待 iCloud 分发';
     } catch (e) {
       debugPrint('iCloud 同步失败: $e');
-      if (current()) _lastStatusMessage = 'iCloud 同步失败，本地记录已保留，请重试';
+      if (current()) {
+        final reason = _unavailableReason;
+        _lastStatusMessage = reason != null && reason.isNotEmpty
+            ? 'iCloud 同步失败：$reason'
+            : 'iCloud 同步失败，本地记录已保留，请重试';
+      }
     } finally {
       _isSyncing = false;
       notifyListeners();

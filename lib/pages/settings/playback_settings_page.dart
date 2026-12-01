@@ -7,11 +7,14 @@ import 'package:THLRedLook/core/store/local_store.dart';
 import 'package:THLRedLook/core/player/playback_engine.dart';
 import 'package:THLRedLook/models/danmaku/danmaku_models.dart';
 import 'package:THLRedLook/pages/settings/player_fill_settings_page.dart';
+import 'package:THLRedLook/utils/screen/app_layout.dart';
 import 'package:THLRedLook/utils/theme/app_colors.dart';
 import 'package:THLRedLook/views/common/widgets.dart';
 import 'package:THLRedLook/core/danmaku/external_danmaku_session.dart';
 import 'package:THLRedLook/views/player/external_danmaku_controls.dart';
 import 'package:THLRedLook/views/player/player_danmaku_sheet_view.dart';
+import 'package:THLRedLook/views/settings/settings_switch_tile.dart';
+import 'package:THLRedLook/views/settings/settings_tile.dart';
 
 class PlaybackSettingsPage extends StatelessWidget {
   const PlaybackSettingsPage({super.key, required this.store});
@@ -120,18 +123,22 @@ class PlaybackSettingsPage extends StatelessWidget {
                 ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
               ),
             ),
-            for (final q in qualities)
-              ListTile(
-                title: Text(q['label'] as String),
+            for (var i = 0; i < qualities.length; i++)
+              SettingsTile(
+                autofocus: i == 0,
+                title: Text(qualities[i]['label'] as String),
                 trailing:
-                    store.playbackPreferences.quality == (q['value'] as int)
+                    store.playbackPreferences.quality ==
+                        (qualities[i]['value'] as int)
                     ? const Icon(
                         Icons.check_rounded,
                         color: AppColors.hongguoRed,
                       )
                     : null,
-                onTap: () => Navigator.pop(context, q['value'] as int),
+                onTap: () =>
+                    Navigator.pop(context, qualities[i]['value'] as int),
               ),
+            const SizedBox(height: 12),
           ],
         ),
       ),
@@ -165,17 +172,21 @@ class PlaybackSettingsPage extends StatelessWidget {
                 ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
               ),
             ),
-            for (final s in speeds)
-              ListTile(
-                title: Text('${s}x${s == 1.0 ? ' (正常速度)' : ''}'),
-                trailing: store.playbackPreferences.speed == s
+            for (var i = 0; i < speeds.length; i++)
+              SettingsTile(
+                autofocus: i == 0,
+                title: Text(
+                  '${speeds[i]}x${speeds[i] == 1.0 ? ' (正常速度)' : ''}',
+                ),
+                trailing: store.playbackPreferences.speed == speeds[i]
                     ? const Icon(
                         Icons.check_rounded,
                         color: AppColors.hongguoRed,
                       )
                     : null,
-                onTap: () => Navigator.pop(context, s),
+                onTap: () => Navigator.pop(context, speeds[i]),
               ),
+            const SizedBox(height: 12),
           ],
         ),
       ),
@@ -193,6 +204,7 @@ class PlaybackSettingsPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
+    final isTv = AppLayout.isTelevision(context);
 
     return ListenableBuilder(
       listenable: store,
@@ -254,81 +266,156 @@ class PlaybackSettingsPage extends StatelessWidget {
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(16),
                 ),
-                child: Column(
-                  children: [
-                    ListTile(
-                      key: const ValueKey('settings-engine-entry'),
-                      leading: const Icon(Icons.memory_rounded),
-                      title: const Text('播放内核'),
-                      subtitle: Text(
-                        supportsSystemPlaybackEngine
-                            ? prefs.engine.label
-                            : 'MPV（当前平台固定使用）',
-                      ),
-                      trailing: supportsSystemPlaybackEngine
-                          ? const Icon(Icons.chevron_right_rounded)
-                          : null,
-                      onTap: supportsSystemPlaybackEngine
-                          ? () => _chooseEngine(context)
-                          : null,
-                    ),
-                    const Divider(height: 1, indent: 56),
-                    ListTile(
-                      leading: const Icon(Icons.hd_outlined),
-                      title: const Text('默认起播画质'),
-                      subtitle: Text(qualityLabel),
-                      trailing: const Icon(Icons.chevron_right_rounded),
-                      onTap: () => _chooseQuality(context),
-                    ),
-                    const Divider(height: 1, indent: 56),
-                    ListTile(
-                      leading: const Icon(Icons.speed_rounded),
-                      title: const Text('默认播放倍速'),
-                      subtitle: Text('${prefs.speed}x'),
-                      trailing: const Icon(Icons.chevron_right_rounded),
-                      onTap: () => _chooseSpeed(context),
-                    ),
-                    const Divider(height: 1, indent: 56),
-                    ListTile(
-                      key: const ValueKey('playback-settings-fill-style-entry'),
-                      leading: const Icon(Icons.aspect_ratio_rounded),
-                      title: const Text('播放器填充样式'),
-                      subtitle: Text(prefs.fillStyle.label),
-                      trailing: const Icon(Icons.chevron_right_rounded),
-                      onTap: () => Navigator.push(
-                        context,
-                        MaterialPageRoute<void>(
-                          builder: (_) => PlayerFillSettingsPage(store: store),
-                        ),
-                      ),
-                    ),
-                    if (defaultTargetPlatform == TargetPlatform.android ||
-                        defaultTargetPlatform == TargetPlatform.iOS) ...[
-                      const Divider(height: 1, indent: 56),
-                      SwitchListTile.adaptive(
-                        key: const ValueKey('settings-pip-switch'),
-                        secondary: const Icon(
-                          Icons.picture_in_picture_alt_rounded,
-                        ),
-                        title: const Text('画中画模式'),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Column(
+                    children: [
+                      SettingsTile(
+                        key: const ValueKey('settings-engine-entry'),
+                        autofocus: isTv && supportsSystemPlaybackEngine,
+                        leading: const Icon(Icons.memory_rounded),
+                        title: const Text('播放内核'),
                         subtitle: Text(
-                          prefs.pictureInPicture
-                              ? '已开启画中画，播放时支持悬浮小窗播放'
-                              : '关闭后播放器隐藏画中画入口',
+                          supportsSystemPlaybackEngine
+                              ? prefs.engine.label
+                              : 'MPV（当前平台固定使用）',
                         ),
-                        value: prefs.pictureInPicture,
-                        activeThumbColor: AppColors.white,
-                        activeTrackColor: AppColors.hongguoRed,
-                        onChanged: (val) async {
-                          final updated = prefs.copyWith(pictureInPicture: val);
-                          await saveUserChange(
-                            context,
-                            () => store.setPlaybackPreferences(updated),
-                          );
-                        },
+                        onTap: supportsSystemPlaybackEngine
+                            ? () => _chooseEngine(context)
+                            : null,
                       ),
+                      const Divider(height: 1, indent: 56),
+                      SettingsTile(
+                        autofocus: isTv && !supportsSystemPlaybackEngine,
+                        leading: const Icon(Icons.hd_outlined),
+                        title: const Text('默认起播画质'),
+                        subtitle: Text(qualityLabel),
+                        onTap: () => _chooseQuality(context),
+                      ),
+                      const Divider(height: 1, indent: 56),
+                      SettingsTile(
+                        leading: const Icon(Icons.speed_rounded),
+                        title: const Text('默认播放倍速'),
+                        subtitle: Text('${prefs.speed}x'),
+                        onTap: () => _chooseSpeed(context),
+                      ),
+                      const Divider(height: 1, indent: 56),
+                      SettingsTile(
+                        key: const ValueKey(
+                          'playback-settings-fill-style-entry',
+                        ),
+                        leading: const Icon(Icons.aspect_ratio_rounded),
+                        title: const Text('播放器填充样式'),
+                        subtitle: Text(prefs.fillStyle.label),
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute<void>(
+                            builder: (_) =>
+                                PlayerFillSettingsPage(store: store),
+                          ),
+                        ),
+                      ),
+                      if (!isTv) ...[
+                        const Divider(height: 1, indent: 56),
+                        SettingsSwitchTile(
+                          key: const ValueKey('settings-pip-switch'),
+                          leading: const Icon(
+                            Icons.picture_in_picture_alt_rounded,
+                          ),
+                          title: const Text('画中画模式'),
+                          subtitle: Text(
+                            prefs.pictureInPicture
+                                ? (defaultTargetPlatform ==
+                                              TargetPlatform.macOS ||
+                                          defaultTargetPlatform ==
+                                              TargetPlatform.windows ||
+                                          defaultTargetPlatform ==
+                                              TargetPlatform.linux)
+                                      ? '已开启画中画，支持置顶悬浮迷你小窗（快捷键 P）'
+                                      : '已开启画中画，播放时支持悬浮小窗播放'
+                                : '关闭后播放器隐藏画中画入口',
+                          ),
+                          value: prefs.pictureInPicture,
+                          onChanged: (val) async {
+                            final updated = prefs.copyWith(
+                              pictureInPicture: val,
+                            );
+                            await saveUserChange(
+                              context,
+                              () => store.setPlaybackPreferences(updated),
+                            );
+                          },
+                        ),
+                        const Divider(height: 1, indent: 56),
+                        SettingsSwitchTile(
+                          key: const ValueKey(
+                            'settings-background-audio-switch',
+                          ),
+                          leading: const Icon(Icons.headphones_rounded),
+                          title: const Text('后台收听（听剧模式）'),
+                          subtitle: Text(
+                            prefs.backgroundAudio
+                                ? '退至后台或锁屏时保持声音连续播放，接管锁屏控制'
+                                : '退至后台或锁屏时自动暂停播放',
+                          ),
+                          value: prefs.backgroundAudio,
+                          onChanged: (val) async {
+                            final updated = prefs.copyWith(
+                              backgroundAudio: val,
+                            );
+                            await saveUserChange(
+                              context,
+                              () => store.setPlaybackPreferences(updated),
+                            );
+                          },
+                        ),
+                        const Divider(height: 1, indent: 56),
+                        SettingsSwitchTile(
+                          key: const ValueKey(
+                            'settings-episode-transition-switch',
+                          ),
+                          leading: const Icon(Icons.animation_rounded),
+                          title: const Text('切集过渡动画'),
+                          subtitle: Text(
+                            prefs.episodeTransition
+                                ? '上下滑或选集切换时展示平滑位移动画'
+                                : '已关闭动效，极速秒切下一集',
+                          ),
+                          value: prefs.episodeTransition,
+                          onChanged: (val) async {
+                            final updated = prefs.copyWith(
+                              episodeTransition: val,
+                            );
+                            await saveUserChange(
+                              context,
+                              () => store.setPlaybackPreferences(updated),
+                            );
+                          },
+                        ),
+                        const Divider(height: 1, indent: 56),
+                        SettingsSwitchTile(
+                          key: const ValueKey('settings-quiet-advance-switch'),
+                          leading: const Icon(Icons.fullscreen_rounded),
+                          title: const Text('切集不弹出控制条'),
+                          subtitle: Text(
+                            prefs.quietEpisodeAdvance
+                                ? '上下键切集或自动连播时保持全屏沉浸，不弹出控制条'
+                                : '切换剧集后自动显示播放控制条',
+                          ),
+                          value: prefs.quietEpisodeAdvance,
+                          onChanged: (val) async {
+                            final updated = prefs.copyWith(
+                              quietEpisodeAdvance: val,
+                            );
+                            await saveUserChange(
+                              context,
+                              () => store.setPlaybackPreferences(updated),
+                            );
+                          },
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
 

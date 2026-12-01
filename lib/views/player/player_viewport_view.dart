@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
@@ -20,7 +22,11 @@ import 'package:THLRedLook/pages/sources/sources_page.dart';
 import 'package:THLRedLook/views/television/television_controls.dart';
 import 'package:THLRedLook/core/enhancement/video_enhancement.dart';
 import 'package:THLRedLook/views/common/widgets.dart';
+import 'package:THLRedLook/views/player/desktop_pip_overlay.dart';
 import 'package:THLRedLook/views/player/player_controls_view.dart';
+import 'package:THLRedLook/views/player/player_loading_overlay_view.dart';
+import 'package:THLRedLook/views/player/player_pip_placeholder_view.dart';
+import 'package:THLRedLook/views/player/player_save_warning_banner.dart';
 import 'package:THLRedLook/models/danmaku/danmaku_models.dart';
 import 'package:THLRedLook/core/player/playback_preferences.dart';
 
@@ -70,16 +76,22 @@ class PlayerViewportView extends StatelessWidget {
     required this.onSeekTo,
     required this.onPlay,
     required this.onRotate,
+    this.desktopFullscreen = false,
+    this.onDesktopFullscreen,
     required this.onBack,
     required this.onRetry,
     required this.onSwitchOnline,
     required this.onSaveProgress,
+    this.onDismissSaveWarning,
     required this.onOpenPanel,
     this.onRoutes,
     required this.onToggleDanmaku,
     this.onDanmakuSettings,
     required this.onRetryDanmaku,
     required this.onPushToDevice,
+    this.onCast,
+    this.casting = false,
+    this.castOverlay,
     required this.onEnterPictureInPicture,
     this.onRestorePictureInPicture,
     required this.onTelevisionEpisodes,
@@ -90,16 +102,40 @@ class PlayerViewportView extends StatelessWidget {
     this.topPadding = 0.0,
     this.obscureVideo = false,
     this.onOpenFull,
+    this.videoFit = BoxFit.contain,
+    this.backgroundAudio = false,
+    this.onToggleBackgroundAudio,
+    this.listeningMode = false,
+    this.listeningOverlay,
+    this.episodeTransition = true,
+    this.videoCaptureKey,
+    this.transitionSnapshot,
+    this.transitionSnapshotVisible = false,
+    this.transitionDirection = 1,
+    this.switchingSlowHint = false,
   });
 
   final double topPadding;
   final bool obscureVideo;
   final VoidCallback? onOpenFull;
   final PlayerFillStyle? fillStyle;
+  final BoxFit videoFit;
+  final bool backgroundAudio;
+  final bool listeningMode;
+  final Widget? listeningOverlay;
+  final bool episodeTransition;
+  final GlobalKey? videoCaptureKey;
+  final ui.Image? transitionSnapshot;
+  final bool transitionSnapshotVisible;
+  final int transitionDirection;
+  final bool switchingSlowHint;
+  final VoidCallback? onToggleBackgroundAudio;
   final VoidCallback? onComments;
   final Future<PlaybackTechnicalDiagnostics?> Function()? onFetchDiagnostics;
   final bool television;
   final bool fullscreen;
+  final bool desktopFullscreen;
+  final VoidCallback? onDesktopFullscreen;
   final bool pictureInPictureVisible;
   final bool pictureInPictureRequested;
   final bool mobile;
@@ -145,11 +181,15 @@ class PlayerViewportView extends StatelessWidget {
   final Future<void> Function() onRetry;
   final Future<void> Function() onSwitchOnline;
   final Future<void> Function() onSaveProgress;
+  final VoidCallback? onDismissSaveWarning;
   final Future<void> Function(PlayerMenuSection) onOpenPanel;
   final Future<void> Function() onToggleDanmaku;
   final Future<void> Function()? onDanmakuSettings;
   final Future<void> Function() onRetryDanmaku;
   final Future<void> Function()? onPushToDevice;
+  final Future<void> Function()? onCast;
+  final bool casting;
+  final Widget? castOverlay;
   final Future<void> Function()? onEnterPictureInPicture;
   final Future<void> Function()? onRestorePictureInPicture;
   final Future<void> Function(BuildContext) onTelevisionEpisodes;
@@ -170,130 +210,26 @@ class PlayerViewportView extends StatelessWidget {
     final hideOverlayForPictureInPicture = pictureInPictureVisible;
     final showDanmaku = plan?.offline != true;
     final isAndroid = defaultTargetPlatform == TargetPlatform.android;
-    final showPipPlaceholder = hideOverlayForPictureInPicture && !isAndroid;
+    final isDesktop =
+        !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.linux);
+    final showPipPlaceholder =
+        hideOverlayForPictureInPicture && !isAndroid && !isDesktop;
     final Widget controls = showPipPlaceholder
-        ? Stack(
-            fit: StackFit.expand,
-            children: [
-              Align(
-                alignment: Alignment.topLeft,
-                child: SafeArea(
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Material(
-                      color: AppColors.blackWithAlpha(0.6),
-                      shape: const CircleBorder(),
-                      child: IconButton(
-                        key: const ValueKey('player-pip-viewport-back'),
-                        icon: const Icon(
-                          Icons.arrow_back_ios_new_rounded,
-                          color: Colors.white,
-                          size: 20,
-                        ),
-                        tooltip: '退出播放',
-                        onPressed: onBack,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              Center(
-                child: Container(
-                  margin: const EdgeInsets.symmetric(horizontal: 24),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 24,
-                    vertical: 28,
-                  ),
-                  decoration: BoxDecoration(
-                    color: AppColors.blackWithAlpha(0.78),
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(
-                      color: Colors.white.withValues(alpha: 0.15),
-                      width: 1,
-                    ),
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 56,
-                        height: 56,
-                        decoration: BoxDecoration(
-                          color: AppColors.hongguoRed.withValues(alpha: 0.15),
-                          shape: BoxShape.circle,
-                        ),
-                        child: const Icon(
-                          Icons.picture_in_picture_alt_rounded,
-                          color: AppColors.hongguoRed,
-                          size: 30,
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                      Text(
-                        title,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 15,
-                          fontWeight: FontWeight.bold,
-                        ),
-                        textAlign: TextAlign.center,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        '正在画中画窗口中播放',
-                        style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.7),
-                          fontSize: 13,
-                        ),
-                      ),
-                      const SizedBox(height: 22),
-                      Wrap(
-                        spacing: 12,
-                        runSpacing: 10,
-                        alignment: WrapAlignment.center,
-                        children: [
-                          FilledButton.icon(
-                            key: const ValueKey('player-pip-restore-btn'),
-                            onPressed: onRestorePictureInPicture,
-                            icon: const Icon(
-                              Icons.fullscreen_rounded,
-                              size: 18,
-                            ),
-                            label: const Text('恢复应用内播放'),
-                            style: FilledButton.styleFrom(
-                              backgroundColor: AppColors.hongguoRed,
-                              foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 16,
-                                vertical: 10,
-                              ),
-                            ),
-                          ),
-                          OutlinedButton.icon(
-                            key: const ValueKey('player-pip-exit-btn'),
-                            onPressed: onBack,
-                            icon: const Icon(Icons.close_rounded, size: 18),
-                            label: const Text('退出播放'),
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: Colors.white,
-                              side: BorderSide(
-                                color: Colors.white.withValues(alpha: 0.4),
-                              ),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 16,
-                                vertical: 10,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
+        ? PlayerPipPlaceholderView(
+            title: title,
+            onBack: onBack,
+            onRestorePictureInPicture: onRestorePictureInPicture,
+          )
+        : (hideOverlayForPictureInPicture && isDesktop)
+        ? DesktopPipOverlay(
+            player: player,
+            title: title,
+            onRestore: onRestorePictureInPicture,
+            onBack: onBack,
+            onTogglePlayback: onTogglePlayback,
           )
         : hideOverlayForPictureInPicture
         ? const SizedBox.shrink()
@@ -329,6 +265,8 @@ class PlayerViewportView extends StatelessWidget {
             onTogglePlayback: onTogglePlayback,
             swipeEnabled: mobile,
             onFullscreen: onRotate,
+            desktopFullscreen: desktopFullscreen,
+            onDesktopFullscreen: onDesktopFullscreen,
             onBack: onBack,
             onFocusSurface: playerFocus.requestFocus,
             onSeek: onSeekTo,
@@ -346,6 +284,8 @@ class PlayerViewportView extends StatelessWidget {
             onDanmakuSettings: showDanmaku ? onDanmakuSettings : null,
             onRetryDanmaku: danmaku.canRetry ? onRetryDanmaku : null,
             onPush: isMediaIdNull ? onPushToDevice : null,
+            onCast: onCast,
+            casting: casting,
             onPictureInPicture: canUsePictureInPicture
                 ? onEnterPictureInPicture
                 : null,
@@ -354,23 +294,27 @@ class PlayerViewportView extends StatelessWidget {
             onNext: index + 1 < detail.episodes.length
                 ? () => onPlay(index + 1)
                 : null,
+            backgroundAudio: backgroundAudio,
+            onToggleBackgroundAudio: onToggleBackgroundAudio,
           );
 
     final layeredControls = Stack(
       fit: StackFit.expand,
       children: [
         if (!hideOverlayForPictureInPicture) ...[
-          DanmakuOverlay(
-            controller: danmaku,
-            aspectRatio: aspectRatio ?? 1,
-            style: danmakuStyle ?? const DanmakuStyle(),
+          RepaintBoundary(
+            child: DanmakuOverlay(
+              controller: danmaku,
+              aspectRatio: aspectRatio ?? 1,
+              style: danmakuStyle ?? const DanmakuStyle(),
+            ),
           ),
           ?controlsOverlay,
         ],
         if (hideOverlayForPictureInPicture)
           controls
         else if (controlsOverlay == null)
-          controls,
+          RepaintBoundary(child: controls),
       ],
     );
 
@@ -404,79 +348,114 @@ class PlayerViewportView extends StatelessWidget {
                   children: [
                     if (videoBuilder != null)
                       videoBuilder!(layeredControls)
-                    else if (player is LunaExoPlayer)
-                      LunaExoVideoView(
-                        player: player as LunaExoPlayer,
-                        fit: BoxFit.contain,
-                        controls: (_) => layeredControls,
-                      )
-                    else if (videoController != null)
-                      Video(
-                        controller: videoController!,
-                        fit: BoxFit.contain,
-                        aspectRatio: aspectRatio,
-                        controls: (_) => layeredControls,
+                    else
+                      RepaintBoundary(
+                        key: videoCaptureKey,
+                        child: player is LunaExoPlayer
+                            ? LunaExoVideoView(
+                                player: player as LunaExoPlayer,
+                                fit: videoFit,
+                              )
+                            : videoController != null
+                            ? Video(
+                                controller: videoController!,
+                                fit: videoFit,
+                                aspectRatio: aspectRatio,
+                                fill: AppColors.transparent,
+                                controls: null,
+                              )
+                            : const SizedBox.shrink(),
                       ),
-                    if (obscureVideo)
-                      const Positioned.fill(
-                        child: ColoredBox(color: Colors.black),
-                      ),
-                    if (loading && !hideOverlayForPictureInPicture)
-                      DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: AppColors.blackWithAlpha(0.60),
+                    if (transitionSnapshot != null &&
+                        !hideOverlayForPictureInPicture)
+                      IgnorePointer(
+                        child: AnimatedOpacity(
+                          opacity: transitionSnapshotVisible ? 1.0 : 0.0,
+                          duration: Duration(
+                            milliseconds: episodeTransition ? 220 : 120,
+                          ),
+                          curve: Curves.easeOutCubic,
+                          child: AnimatedSlide(
+                            offset:
+                                !episodeTransition || transitionSnapshotVisible
+                                ? Offset.zero
+                                : Offset(
+                                    0,
+                                    transitionDirection >= 0 ? -0.04 : 0.04,
+                                  ),
+                            duration: const Duration(milliseconds: 220),
+                            curve: Curves.easeOutCubic,
+                            child: RawImage(
+                              image: transitionSnapshot,
+                              fit: videoFit,
+                              width: double.infinity,
+                              height: double.infinity,
+                            ),
+                          ),
                         ),
+                      ),
+                    if (switchingSlowHint &&
+                        !loading &&
+                        !hideOverlayForPictureInPicture &&
+                        error == null)
+                      IgnorePointer(
                         child: Center(
-                          child: SingleChildScrollView(
-                            physics: const NeverScrollableScrollPhysics(),
-                            child: Column(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppColors.blackWithAlpha(0.55),
+                              borderRadius: BorderRadius.circular(20),
+                            ),
+                            child: const Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Hero(
-                                  tag: 'drama-cover-${detail.drama.id}',
-                                  child: Container(
-                                    width: 104,
-                                    height: 156,
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(14),
-                                      boxShadow: const [
-                                        BoxShadow(
-                                          color: Color(0x77000000),
-                                          blurRadius: 24,
-                                          offset: Offset(0, 10),
-                                        ),
-                                      ],
-                                    ),
-                                    child: DramaCover(
-                                      drama: detail.drama,
-                                      repository: repository,
-                                      radius: 14,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 20),
-                                const SizedBox(
-                                  width: 26,
-                                  height: 26,
+                                SizedBox(
+                                  width: 15,
+                                  height: 15,
                                   child: CircularProgressIndicator(
-                                    strokeWidth: 2.5,
-                                    color: AppColors.hongguoRed,
+                                    strokeWidth: 2,
+                                    color: AppColors.white,
                                   ),
                                 ),
-                                const SizedBox(height: 12),
+                                SizedBox(width: 8),
                                 Text(
-                                  loadingMessage,
-                                  style: const TextStyle(
+                                  '正在切换下一集…',
+                                  style: TextStyle(
                                     color: AppColors.white,
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
-                                    letterSpacing: 0.3,
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w500,
                                   ),
                                 ),
                               ],
                             ),
                           ),
                         ),
+                      ),
+                    if (obscureVideo)
+                      const Positioned.fill(
+                        child: ColoredBox(color: AppColors.black),
+                      ),
+                    if (videoBuilder == null) layeredControls,
+                    if (listeningMode &&
+                        listeningOverlay != null &&
+                        !hideOverlayForPictureInPicture &&
+                        !loading &&
+                        error == null)
+                      Positioned.fill(child: listeningOverlay!),
+                    if (casting &&
+                        castOverlay != null &&
+                        !hideOverlayForPictureInPicture &&
+                        !loading &&
+                        error == null)
+                      Positioned.fill(child: castOverlay!),
+                    if (loading && !hideOverlayForPictureInPicture)
+                      PlayerLoadingOverlayView(
+                        drama: detail.drama,
+                        repository: repository,
+                        loadingMessage: loadingMessage,
                       ),
                     if (error != null && !hideOverlayForPictureInPicture)
                       ColoredBox(
@@ -553,33 +532,10 @@ class PlayerViewportView extends StatelessWidget {
                   ),
                 ),
               if (saveWarning != null && !hideOverlayForPictureInPicture)
-                Positioned(
-                  top: 52,
-                  left: 12,
-                  right: 12,
-                  child: SafeArea(
-                    bottom: false,
-                    child: Material(
-                      color: AppColors.darkSurfaceHigh,
-                      borderRadius: BorderRadius.circular(8),
-                      child: Padding(
-                        padding: const EdgeInsets.all(8),
-                        child: Wrap(
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            Text(
-                              saveWarning!,
-                              style: const TextStyle(fontSize: 12),
-                            ),
-                            TextButton(
-                              onPressed: onSaveProgress,
-                              child: const Text('重试保存'),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
+                PlayerSaveWarningBanner(
+                  message: saveWarning!,
+                  onRetry: onSaveProgress,
+                  onDismiss: onDismissSaveWarning,
                 ),
               if (onOpenFull != null && !loading && error != null)
                 Positioned(

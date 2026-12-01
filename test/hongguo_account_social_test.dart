@@ -10,12 +10,28 @@ import 'package:THLRedLook/models/catalog/models.dart';
 class _Service extends HongguoAccountService {
   _Service(HongguoAccountSession session) : super(session: session);
   bool fail = false;
+  bool failSocial = false;
+  Drama? lastSocialDrama;
+  Drama? lastSubscribedDrama;
+  bool? lastSubscribeFlag;
   Completer<HongguoSocialSnapshot>? gate;
   HongguoSocialSnapshot value = const HongguoSocialSnapshot([
     HongguoEpisodeLike('7345678901234567998', 1, false, 10),
   ], []);
   @override
-  Future<HongguoSocialSnapshot> social(Drama drama) async => value;
+  Future<HongguoSocialSnapshot> social(Drama drama) async {
+    lastSocialDrama = drama;
+    if (failSocial) {
+      throw const HongguoAccountFailure('官方详情接口服务异常');
+    }
+    return value;
+  }
+
+  @override
+  Future<void> setDramaSubscribed(Drama drama, bool subscribe) async {
+    lastSubscribedDrama = drama;
+    lastSubscribeFlag = subscribe;
+  }
   @override
   Future<HongguoSocialSnapshot> setLiked(
     Drama drama,
@@ -99,5 +115,56 @@ void main() {
     await rejected;
     expect(controller.snapshot(drama), isNull);
     expect(controller.busy(drama), false);
+  });
+  test('待上线剧直接透传内容类型并信任官方 socialDetail 预约状态，失败时不掩盖异常', () async {
+    FlutterSecureStorage.setMockInitialValues({});
+    final session = HongguoAccountSession();
+    await session.bindProfile('social-subscribe-sync');
+    await login(session, '123');
+    final service = _Service(session);
+    final upcoming = Drama(
+      id: 'hongguo:7712340773387111448',
+      source: 'hongguo',
+      sourceId: '7712340773387111448',
+      title: '待上线官方已预约测试剧',
+      cover: '',
+      description: '',
+      episodes: 0,
+      releaseStatus: 'upcoming',
+      onlineDate: '即将上线',
+      contentType: 1007,
+      itemType: 14,
+    );
+
+    final controller = HongguoAccountSocial(service: service);
+    addTearDown(controller.dispose);
+    service.value = const HongguoSocialSnapshot(
+      [],
+      [],
+      onlineSubscribed: true,
+      isOnline: false,
+    );
+    await controller.load(upcoming);
+    expect(service.lastSocialDrama?.contentType, 1007);
+    expect(service.lastSocialDrama?.itemType, 14);
+    expect(controller.isSubscribed(upcoming), isTrue);
+    expect(controller.snapshot(upcoming)?.onlineSubscribed, isTrue);
+
+    controller.markUnsubscribedIds([upcoming.cleanSourceId]);
+    expect(controller.isSubscribed(upcoming), isFalse);
+
+    await controller.subscribe(upcoming, true);
+    expect(service.lastSubscribedDrama?.itemType, 14);
+    expect(service.lastSubscribeFlag, isTrue);
+    expect(controller.isSubscribed(upcoming), isTrue);
+
+    service.failSocial = true;
+    await expectLater(
+      controller.load(upcoming),
+      throwsA(isA<HongguoAccountFailure>()),
+    );
+
+    await session.logout();
+    expect(controller.isSubscribed(upcoming), isFalse);
   });
 }

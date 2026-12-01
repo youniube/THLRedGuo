@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'package:THLRedLook/utils/theme/app_colors.dart';
@@ -39,12 +41,89 @@ class SavedLibrary extends StatefulWidget {
 
 class _SavedLibraryState extends State<SavedLibrary> {
   final _search = TextEditingController();
+  late final PrivacyVaultController _vaultController = PrivacyVaultController(
+    widget.store.preferences,
+  );
   String _filter = '';
+  bool _managingHistory = false;
+  final Set<String> _selectedHistoryIds = {};
 
   @override
   void dispose() {
     _search.dispose();
+    _vaultController.dispose();
     super.dispose();
+  }
+
+  Future<void> _removeSingleHistory(Drama drama) async {
+    final epoch = widget.store.profileEpoch;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('删除这条观看记录？'),
+        content: Text('确定要从历史记录中移除《${drama.title}》吗？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted && epoch == widget.store.profileEpoch) {
+      await saveUserChange(
+        context,
+        () => widget.store.removeHistory(drama.id),
+      );
+      if (mounted) {
+        setState(() => _selectedHistoryIds.remove(drama.id));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('已删除《${drama.title}》观看记录'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _removeSelectedHistory() async {
+    final ids = _selectedHistoryIds.toList();
+    if (ids.isEmpty) return;
+    final epoch = widget.store.profileEpoch;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('删除选中的 ${ids.length} 条记录？'),
+        content: const Text('删除后对应观看进度将从当前历史列表中移除。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted && epoch == widget.store.profileEpoch) {
+      await saveUserChange(
+        context,
+        () => widget.store.removeHistoryBatch(ids),
+      );
+      if (mounted) {
+        setState(() {
+          _selectedHistoryIds.clear();
+          _managingHistory = false;
+        });
+      }
+    }
   }
 
   Future<void> _clearHistory() async {
@@ -151,6 +230,8 @@ class _SavedLibraryState extends State<SavedLibrary> {
     final badge = state == null
         ? null
         : '${state.label}${state.hasUpdates ? ' · ${state.updateLabel}' : ''}';
+    final selecting = widget.history && _managingHistory;
+    final selected = _selectedHistoryIds.contains(drama.id);
     return DramaTile(
       key: ValueKey('saved-${drama.id}'),
       drama: drama,
@@ -158,12 +239,51 @@ class _SavedLibraryState extends State<SavedLibrary> {
       focusNode: focusNode,
       onFocus: onFocus,
       compact: compact,
-      onTap: () => widget.onOpen(drama),
-      onMore: () => _actions(drama),
-      actions: DramaActionButton(
-        drama: drama,
-        onPressed: () => _actions(drama),
-      ),
+      selected: selecting ? selected : null,
+      onTap: selecting
+          ? () => setState(() {
+              if (selected) {
+                _selectedHistoryIds.remove(drama.id);
+              } else {
+                _selectedHistoryIds.add(drama.id);
+              }
+            })
+          : () => widget.onOpen(drama),
+      onLongPress: widget.history && !selecting
+          ? () => setState(() {
+              _managingHistory = true;
+              _selectedHistoryIds.add(drama.id);
+            })
+          : null,
+      onMore: selecting ? null : () => _actions(drama),
+      actions: selecting
+          ? null
+          : Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (widget.history)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: IconButton.filledTonal(
+                      key: ValueKey('history-delete-${drama.id}'),
+                      tooltip: '删除观看记录',
+                      onPressed: () => unawaited(_removeSingleHistory(drama)),
+                      icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                      style: IconButton.styleFrom(
+                        backgroundColor: AppColors.blackWithAlpha(0.64),
+                        foregroundColor: AppColors.white,
+                        minimumSize: const Size(36, 36),
+                        padding: const EdgeInsets.all(6),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ),
+                  ),
+                DramaActionButton(
+                  drama: drama,
+                  onPressed: () => _actions(drama),
+                ),
+              ],
+            ),
       badge: badge,
       subtitle: watched == null
           ? SourceSite.byId(drama.source).name
@@ -173,16 +293,15 @@ class _SavedLibraryState extends State<SavedLibrary> {
 
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
-    animation: widget.store,
+    animation: Listenable.merge([widget.store, _vaultController]),
     builder: (context, _) {
       final currentSource = widget.store.source;
       final history = widget.store.historyForSource(currentSource);
       final all = widget.history
           ? history.map((entry) => entry.drama).toList()
           : widget.store.favoritesForSource(currentSource);
-      final vaultController = PrivacyVaultController(widget.store.preferences);
       final items = all.where((drama) {
-        if (!widget.history && vaultController.isInVault(drama.id)) {
+        if (_vaultController.isInVault(drama.id)) {
           return false;
         }
         if (!matchesDramaQuery(drama, _search.text)) return false;
@@ -213,7 +332,7 @@ class _SavedLibraryState extends State<SavedLibrary> {
                   '${widget.history ? '最近观看' : '我的追剧'} · ${items.length}',
                   style: Theme.of(context).textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.bold,
-                    color: Colors.white,
+                    color: AppColors.white,
                   ),
                 ),
               ),
@@ -227,19 +346,60 @@ class _SavedLibraryState extends State<SavedLibrary> {
                   ),
                   onPressed: _openPrivacyVault,
                 ),
-              if (widget.history && all.isNotEmpty)
+              if (widget.history && all.isNotEmpty) ...[
+                TextButton(
+                  key: const ValueKey('history-manage-toggle'),
+                  onPressed: () => setState(() {
+                    _managingHistory = !_managingHistory;
+                    if (!_managingHistory) _selectedHistoryIds.clear();
+                  }),
+                  child: Text(_managingHistory ? '完成' : '管理'),
+                ),
                 IconButton(
+                  key: const ValueKey('history-clear-all'),
                   tooltip: '清空观看记录',
                   onPressed: _clearHistory,
                   icon: const Icon(
                     Icons.delete_outline_rounded,
                     size: 20,
-                    color: Colors.white70,
+                    color: AppColors.white70,
                   ),
                 ),
+              ],
             ],
           ),
         ),
+        if (widget.history && _managingHistory && items.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Row(
+              children: [
+                TextButton(
+                  onPressed: () => setState(() {
+                    if (_selectedHistoryIds.length == items.length) {
+                      _selectedHistoryIds.clear();
+                    } else {
+                      _selectedHistoryIds
+                        ..clear()
+                        ..addAll(items.map((item) => item.id));
+                    }
+                  }),
+                  child: Text(
+                    _selectedHistoryIds.length == items.length ? '取消全选' : '全选',
+                  ),
+                ),
+                const Spacer(),
+                FilledButton.tonalIcon(
+                  key: const ValueKey('history-delete-selected'),
+                  onPressed: _selectedHistoryIds.isEmpty
+                      ? null
+                      : _removeSelectedHistory,
+                  icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                  label: Text('删除选中 (${_selectedHistoryIds.length})'),
+                ),
+              ],
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
           child: TextField(
@@ -249,17 +409,17 @@ class _SavedLibraryState extends State<SavedLibrary> {
             controller: _search,
             onChanged: (_) => setState(() {}),
             textInputAction: TextInputAction.search,
-            style: const TextStyle(fontSize: 14, color: Colors.white),
+            style: const TextStyle(fontSize: 14, color: AppColors.white),
             decoration: InputDecoration(
               hintText: widget.history ? '搜索观看记录' : '搜索追剧',
               hintStyle: const TextStyle(
                 fontSize: 14,
-                color: Color(0x66FFFFFF),
+                color: AppColors.white40,
               ),
               prefixIcon: const Icon(
                 Icons.search_rounded,
                 size: 20,
-                color: Color(0x80FFFFFF),
+                color: AppColors.white50,
               ),
               suffixIcon: _search.text.isEmpty
                   ? null
@@ -269,11 +429,11 @@ class _SavedLibraryState extends State<SavedLibrary> {
                       icon: const Icon(
                         Icons.close_rounded,
                         size: 18,
-                        color: Color(0x80FFFFFF),
+                        color: AppColors.white50,
                       ),
                     ),
               filled: true,
-              fillColor: const Color(0x14FFFFFF),
+              fillColor: AppColors.white08,
               isDense: true,
               contentPadding: const EdgeInsets.symmetric(
                 horizontal: 14,
@@ -290,7 +450,7 @@ class _SavedLibraryState extends State<SavedLibrary> {
               focusedBorder: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(10),
                 borderSide: const BorderSide(
-                  color: Color(0x33FFFFFF),
+                  color: AppColors.white20,
                   width: 1,
                 ),
               ),

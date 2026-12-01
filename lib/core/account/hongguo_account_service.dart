@@ -3,6 +3,7 @@ import 'hongguo_social_models.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import '../js/catpaw_js_runtime.dart';
 import '../diagnostics/source_diagnostics.dart';
@@ -308,8 +309,9 @@ class HongguoAccountService {
       _check(revision);
       _trace(action, cookies, code: 'NETWORK_ERROR');
       throw const HongguoAccountFailure('账号网络连接失败，请检查网络后重试', 'NETWORK_ERROR');
-    } catch (_) {
+    } catch (e, st) {
       _check(revision);
+      debugPrint('[HongguoAccount] action=$action phase=$phase error=$e\n$st');
       final code = phase == 'prepare'
           ? 'PREPARATION_FAILED'
           : phase == 'parse'
@@ -781,8 +783,9 @@ class HongguoAccountService {
       } on HongguoAccountFailure catch (failure) {
         if (_isFatalAccountFailure(failure, revision)) rethrow;
         batchErrorCode = failure.code;
-      } catch (_) {
+      } catch (e) {
         _check(revision);
+        debugPrint('[HongguoAccount] 批量详情拉取异常: $e');
         batchErrorCode = 'BATCH_DETAIL_FAILED';
       }
     }
@@ -842,8 +845,9 @@ class HongguoAccountService {
               }
             } on HongguoAccountFailure catch (failure) {
               if (_isFatalAccountFailure(failure, revision)) rethrow;
-            } catch (_) {
+            } catch (e) {
               _check(revision);
+              debugPrint('[HongguoAccount] 详情回退拉取失败: $e');
             }
           }
         }),
@@ -1214,7 +1218,15 @@ class HongguoAccountService {
     final revision = session.revision;
     final result = await _call(
       'socialDetail',
-      {'id': drama.cleanSourceId},
+      {
+        'id': drama.cleanSourceId,
+        if (drama.contentType != null && drama.contentType! > 0)
+          'contentType': drama.contentType,
+        if (drama.releaseStatus == 'upcoming' || drama.onlineDate.isNotEmpty)
+          'isUpcoming': true,
+        if (drama.releaseStatus.isNotEmpty)
+          'releaseStatus': drama.releaseStatus,
+      },
       null,
       revision,
     );
@@ -1236,7 +1248,98 @@ class HongguoAccountService {
       error = issue.message;
     }
     _check(revision);
-    return HongguoSocialSnapshot(episodes, people, creatorError: error);
+    return HongguoSocialSnapshot(
+      episodes,
+      people,
+      creatorError: error,
+      onlineSubscribed: result['onlineSubscribed'] == true,
+      isOnline: result['isOnline'] != false,
+    );
+  }
+
+  Future<HongguoCollectionPage<HongguoSubscribeItem>> subscribedDramas({
+    int offset = 0,
+    bool isOnline = false,
+    int tabType = 13,
+    String sessionId = '',
+  }) async {
+    if (!session.loggedIn) throw const HongguoAccountFailure('请先登录红果账号');
+    final revision = session.revision;
+    final result = await _call(
+      'subscribeList',
+      {
+        'offset': offset,
+        'limit': 20,
+        'tabType': tabType,
+        'isOnline': isOnline ? 'true' : 'false',
+        if (sessionId.isNotEmpty) 'sessionId': sessionId,
+      },
+      null,
+      revision,
+    );
+    _check(revision);
+    final rows = result['items'];
+    final hasMore = result['hasMore'];
+    if (rows is! List || hasMore is! bool) {
+      throw const HongguoAccountFailure('官方预约列表格式已变化');
+    }
+    return HongguoCollectionPage<HongguoSubscribeItem>(
+      rows
+          .map(
+            (row) => HongguoSubscribeItem.fromJson(
+              Map<String, dynamic>.from(row as Map),
+            ),
+          )
+          .where((item) => item.id.isNotEmpty)
+          .toList(),
+      hasMore: hasMore,
+      nextOffset: (result['nextOffset'] as num?)?.toInt(),
+    );
+  }
+
+  Future<void> setDramaSubscribed(Drama drama, bool subscribe) async {
+    if (!session.loggedIn) throw const HongguoAccountFailure('请先登录红果账号');
+    final revision = session.revision;
+    await _call(
+      'subscribeAction',
+      {
+        'id': drama.cleanSourceId,
+        'itemType': (drama.itemType != null && drama.itemType! > 0)
+            ? drama.itemType
+            : (drama.contentType == 1007 ? 14 : 1),
+        if (drama.contentType != null && drama.contentType! > 0)
+          'contentType': drama.contentType,
+        'subscribe': subscribe ? '1' : '0',
+      },
+      null,
+      revision,
+    );
+    _check(revision);
+  }
+
+  Future<void> deleteSubscribedDramas(
+    List<String> ids, {
+    bool isOnline = false,
+    int tabType = 13,
+  }) async {
+    if (!session.loggedIn) throw const HongguoAccountFailure('请先登录红果账号');
+    final cleanIds = ids
+        .map((e) => e.replaceFirst('hongguo:', '').trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (cleanIds.isEmpty) return;
+    final revision = session.revision;
+    await _call(
+      'subscribeDelete',
+      {
+        'itemIds': cleanIds,
+        'isOnline': isOnline ? 'true' : 'false',
+        'tabType': tabType,
+      },
+      null,
+      revision,
+    );
+    _check(revision);
   }
 
   Future<HongguoSocialSnapshot> setLiked(

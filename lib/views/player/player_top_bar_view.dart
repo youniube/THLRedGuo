@@ -11,6 +11,8 @@ class PlayerTopBarView extends StatelessWidget {
     required this.compact,
     required this.onBack,
     required this.onFullscreen,
+    this.onCast,
+    this.casting = false,
   });
 
   final String title;
@@ -18,20 +20,28 @@ class PlayerTopBarView extends StatelessWidget {
   final bool compact;
   final VoidCallback onBack;
   final VoidCallback onFullscreen;
+  final VoidCallback? onCast;
+  final bool casting;
 
   Widget _iconButton({
+    Key? key,
     required String tooltip,
     required VoidCallback onPressed,
     required IconData icon,
+    bool highlighted = false,
   }) => Padding(
     padding: const EdgeInsets.symmetric(horizontal: 2),
     child: DecoratedBox(
       decoration: BoxDecoration(
-        color: const Color(0x59000000),
+        color: highlighted ? AppColors.hongguoRed : AppColors.black35,
         borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: const Color(0x26FFFFFF), width: 0.8),
+        border: Border.all(
+          color: highlighted ? AppColors.hongguoRed : AppColors.white15,
+          width: 0.8,
+        ),
       ),
       child: IconButton(
+        key: key,
         tooltip: tooltip,
         constraints: const BoxConstraints.tightFor(width: 42, height: 42),
         padding: EdgeInsets.zero,
@@ -43,14 +53,23 @@ class PlayerTopBarView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final topPadding = fullscreen ? MediaQuery.paddingOf(context).top : 0.0;
+    final mediaPadding = fullscreen
+        ? MediaQuery.paddingOf(context)
+        : EdgeInsets.zero;
+    final topPadding = mediaPadding.top;
     final double extraTop = topPadding > 0
         ? (topPadding + (compact ? 4.0 : 8.0))
         : (compact ? 8.0 : 8.0);
+    final double leftPadding = mediaPadding.left + 8.0;
+    final double rightPadding = mediaPadding.right + 8.0;
     return Align(
       alignment: Alignment.topCenter,
       child: Padding(
-        padding: EdgeInsets.only(top: extraTop),
+        padding: EdgeInsets.only(
+          top: extraTop,
+          left: leftPadding,
+          right: rightPadding,
+        ),
         child: Row(
           children: [
             _iconButton(
@@ -75,14 +94,18 @@ class PlayerTopBarView extends StatelessWidget {
                   ),
                 ),
               ),
-            ] else
-              const Spacer(),
-            if (compact)
+            ],
+            if (onCast != null)
               _iconButton(
-                tooltip: '旋转与全屏',
-                onPressed: onFullscreen,
-                icon: Icons.screen_rotation_alt_rounded,
+                key: const ValueKey('player-cast-button'),
+                tooltip: casting ? '正在投屏' : '投屏',
+                onPressed: onCast!,
+                highlighted: casting,
+                icon: casting
+                    ? Icons.cast_connected_rounded
+                    : Icons.cast_rounded,
               ),
+            const SizedBox(width: 8),
           ],
         ),
       ),

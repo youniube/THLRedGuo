@@ -3,6 +3,8 @@ import AVKit
 
 public struct TVPlayerView: View {
     @ObservedObject private var accountLibrary = HongguoAccountModel.shared
+    @ObservedObject private var pipCoordinator = TVPictureInPictureCoordinator.shared
+    @ObservedObject private var store = LocalStore.shared
     @StateObject private var viewModel: PlayerViewModel
     @Environment(\.presentationMode) var presentationMode
     @Environment(\.scenePhase) private var scenePhase
@@ -81,7 +83,7 @@ public struct TVPlayerView: View {
                 isSeamlessTransitioning: viewModel.isSeamlessTransitioning
             )
 
-            if let err = viewModel.errorMessage {
+            if viewModel.shouldShowErrorOverlay, let err = viewModel.errorMessage {
                 TVPlayerErrorOverlay(
                     errorMessage: err,
                     isFeedMode: feedActions != nil,
@@ -97,7 +99,7 @@ public struct TVPlayerView: View {
             toastOverlayView
             quickSeekOverlayView
 
-            if isInteractive && !viewModel.isControlsVisible && !viewModel.isEpisodeDrawerVisible && viewModel.errorMessage == nil {
+            if viewModel.shouldShowWakeArea(isInteractive: isInteractive, isShowingInPiP: isShowingThisDramaInPiP) {
                 TVPlayerWakeAreaView(
                     playbackAccessibilityValue: playbackAccessibilityValue,
                     onQuickSeek: { delta in handleQuickSeek(by: delta) },
@@ -118,7 +120,11 @@ public struct TVPlayerView: View {
                             handleNextEpisode()
                         }
                     },
-                    onSelect: { viewModel.showControls() },
+                    onSelect: {
+                        showQuickSeekIndicator = false
+                        viewModel.showControls()
+                    },
+                    onTouchTap: { handleWakeTouchTap() },
                     onMenu: onRemoteMenuPressed,
                     onMoveCommand: handlePictureMoveCommand
                 )
@@ -127,8 +133,8 @@ public struct TVPlayerView: View {
             controlsOverlayView
             TVPlayerDrawersOverlay(viewModel: viewModel)
 
-            if viewModel.isControlsVisible, let error = accountLibrary.libraryWriteError {
-                VStack { Text(error).font(.system(size: 29)).foregroundStyle(.orange).padding(24).background(.black.opacity(0.8)); Spacer() }.padding(.top, 50)
+            if viewModel.isControlsVisible, !viewModel.isAnyDrawerVisible, let error = accountLibrary.libraryWriteError {
+                VStack { Text(error).font(.system(size: 29)).foregroundStyle(TVColors.orange).padding(24).background(TVColors.black.opacity(0.8)); Spacer() }.padding(.top, 50)
             }
         }
         .focusSection()
@@ -152,7 +158,7 @@ public struct TVPlayerView: View {
             viewModel.setSceneActive(active)
         }
         .onPlayPauseCommand {
-            guard !viewModel.isControlsVisible else { return }
+            guard viewModel.canHandlePicturePlayPauseCommand() else { return }
             viewModel.togglePlayPause()
         }
         .onExitCommand(perform: onRemoteMenuPressed)
@@ -169,17 +175,17 @@ public struct TVPlayerView: View {
                 presentationMode.wrappedValue.dismiss()
             }
         }
-        .onChange(of: viewModel.isEpisodeDrawerVisible) { _, isVisible in
-            if !isVisible { viewModel.showControls() }
-        }
-        .onChange(of: viewModel.isDanmakuSettingsVisible) { _, isVisible in
-            if !isVisible { viewModel.showControls() }
-        }
-        .onChange(of: viewModel.isSpeedSheetVisible) { _, isVisible in
-            if !isVisible { viewModel.showControls() }
-        }
         .onChange(of: viewModel.isQualitySheetVisible) { _, isVisible in
-            if !isVisible { viewModel.restoreFocusTarget = .quality; viewModel.showControls() }
+            if !isVisible { viewModel.restoreFocusTarget = .quality }
+        }
+        .onChange(of: viewModel.isAnyDrawerVisible) { wasVisible, isVisible in
+            if isVisible {
+                isScrubbing = false
+                quickSeekHideWorkItem?.cancel()
+                showQuickSeekIndicator = false
+            } else if wasVisible {
+                viewModel.showControls()
+            }
         }
         .onChange(of: drama.id) { _, _ in
             Task {
@@ -192,6 +198,29 @@ public struct TVPlayerView: View {
                 )
             }
         }
+        .onChange(of: viewModel.isControlsVisible) { _, visible in
+            if visible && showQuickSeekIndicator {
+                quickSeekHideWorkItem?.cancel()
+                showQuickSeekIndicator = false
+            }
+        }
+        .onChange(of: pipCoordinator.isPictureInPictureActive) { _, active in
+            guard active, !pipCoordinator.isRestoring, isPlayerPresented, feedActions == nil,
+                  pipCoordinator.currentSession?.drama.id == drama.id else { return }
+            handleExit()
+        }
+        .onReceive(pipCoordinator.$shouldRestoreFullScreen) { shouldRestore in
+            guard shouldRestore, isPlayerPresented,
+                  pipCoordinator.currentSession?.drama.id == drama.id else { return }
+            pipCoordinator.markRestoreHandled()
+            viewModel.restoreFromPictureInPictureIfActive()
+        }
+    }
+
+    private var isShowingThisDramaInPiP: Bool {
+        (pipCoordinator.isPictureInPictureActive || pipCoordinator.isStartingPiP) &&
+            !pipCoordinator.isRestoring &&
+            pipCoordinator.currentSession?.drama.id == drama.id
     }
 
     // MARK: - 子视图组件拆解
@@ -200,7 +229,22 @@ public struct TVPlayerView: View {
     private var videoSurfaceView: some View {
         TVTheme.backgroundGradient.ignoresSafeArea()
 
-        if let compatible = viewModel.mpvPlayer {
+        if isShowingThisDramaInPiP {
+            ZStack {
+                TVColors.black.ignoresSafeArea()
+                VStack(spacing: 20) {
+                    Image(systemName: "pip")
+                        .font(.system(size: 56, weight: .semibold))
+                        .foregroundColor(TVColors.white.opacity(0.85))
+                    Text("画中画悬浮播放中")
+                        .font(.system(size: 26, weight: .medium))
+                        .foregroundColor(TVColors.white.opacity(0.85))
+                    TVButton(title: "恢复全屏播放", icon: "pip.exit", isProminent: true) {
+                        viewModel.restoreFromPictureInPictureIfActive()
+                    }
+                }
+            }
+        } else if let compatible = viewModel.mpvPlayer {
             MPVPlayerView(controller: compatible)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
@@ -211,6 +255,8 @@ public struct TVPlayerView: View {
                 isPlaying: viewModel.wantsPlayback,
                 playbackRate: Double(viewModel.playbackRate),
                 videoBackgroundStyle: 0,
+                transitionEpoch: viewModel.transitionEpoch,
+                hasError: viewModel.errorMessage != nil,
                 onPipControllerReady: { pip in
                     viewModel.bindPictureInPictureController(pip)
                 }
@@ -219,9 +265,9 @@ public struct TVPlayerView: View {
             .ignoresSafeArea()
         } else if !viewModel.isLoading && viewModel.errorMessage == nil {
             ZStack {
-                Color.black.ignoresSafeArea()
+                TVColors.black.ignoresSafeArea()
                 LinearGradient(
-                    colors: [TVColors.playerTopGradient, Color.black],
+                    colors: [TVColors.playerTopGradient, TVColors.black],
                     startPoint: .top,
                     endPoint: .bottom
                 ).ignoresSafeArea()
@@ -231,7 +277,7 @@ public struct TVPlayerView: View {
 
     @ViewBuilder
     private var danmakuOverlayView: some View {
-        if viewModel.danmakuEnabled {
+        if viewModel.danmakuEnabled && !isShowingThisDramaInPiP {
             TVDanmakuView(
                 danmakus: viewModel.activeDanmakus,
                 position: viewModel.currentTime,
@@ -249,17 +295,17 @@ public struct TVPlayerView: View {
             VStack {
                 HStack(spacing: 12) {
                     Image(systemName: "sparkles")
-                        .foregroundColor(.yellow)
+                        .foregroundColor(TVColors.yellow)
                         .font(.system(size: 20))
                     Text(toast)
                         .font(.system(size: 20, weight: .semibold))
-                        .foregroundColor(.white)
+                        .foregroundColor(TVColors.white)
                 }
                 .padding(.horizontal, 28)
                 .padding(.vertical, 14)
-                .background(Capsule().fill(Color.black.opacity(0.88)))
-                .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
-                .shadow(color: .black.opacity(0.6), radius: 12, y: 6)
+                .background(Capsule().fill(TVColors.black.opacity(0.88)))
+                .overlay(Capsule().stroke(TVColors.white.opacity(0.2), lineWidth: 1))
+                .shadow(color: TVColors.black.opacity(0.6), radius: 12, y: 6)
                 .padding(.top, 48)
 
                 Spacer()
@@ -290,7 +336,7 @@ public struct TVPlayerView: View {
 
     @ViewBuilder
     private var controlsOverlayView: some View {
-        if viewModel.isControlsVisible && (viewModel.errorMessage == nil || viewModel.keepControlsVisible) && !viewModel.isEpisodeDrawerVisible && !viewModel.isDanmakuSettingsVisible && !viewModel.isSpeedSheetVisible && !viewModel.isQualitySheetVisible {
+        if viewModel.shouldShowControlsOverlay(isShowingInPiP: isShowingThisDramaInPiP) {
             TVPlayerControlsOverlay(viewModel: viewModel, forceFocusPlayButton: viewModel.keepControlsVisible, feedActions: playerFeedActions) {
                 handleExit()
             }
@@ -334,9 +380,7 @@ public struct TVPlayerView: View {
     }
 
     private func handlePictureMoveCommand(_ direction: MoveCommandDirection) {
-        guard isInteractive, !isSwitchingFeed,
-              !viewModel.isControlsVisible, !viewModel.isEpisodeDrawerVisible,
-              !viewModel.isDanmakuSettingsVisible, !viewModel.isSpeedSheetVisible && !viewModel.isQualitySheetVisible else { return }
+        guard viewModel.canHandlePictureMoveCommand(isInteractive: isInteractive, isSwitchingFeed: isSwitchingFeed) else { return }
         switch direction {
         case .left:
             handleQuickSeek(by: -10)
@@ -344,7 +388,10 @@ public struct TVPlayerView: View {
             handleQuickSeek(by: 10)
         case .up:
             if let feedActions {
-                if feedActions.canGoPrevious { feedActions.onPrevious() }
+                if feedActions.canGoPrevious {
+                    viewModel.prepareForSeamlessTransition()
+                    feedActions.onPrevious()
+                }
             } else {
                 handlePreviousEpisode()
             }
@@ -360,20 +407,20 @@ public struct TVPlayerView: View {
     }
 
     private func handlePreviousEpisode() {
-        guard viewModel.currentEpisodeIndex > 1 else {
+        guard let previousNumber = viewModel.adjacentEpisodeNumber(offset: -1) else {
             viewModel.showToast("已经是第 1 集")
             return
         }
-        viewModel.showToast("正在切换至第 \(viewModel.currentEpisodeIndex - 1) 集")
+        viewModel.showToast("正在切换至第 \(previousNumber) 集")
         Task { await viewModel.previousEpisode() }
     }
 
     private func handleNextEpisode() {
-        guard viewModel.currentEpisodeIndex < viewModel.allEpisodes.count else {
+        guard let nextNumber = viewModel.adjacentEpisodeNumber(offset: 1) else {
             viewModel.showToast("已经是最后一集")
             return
         }
-        viewModel.showToast("正在切换至第 \(viewModel.currentEpisodeIndex + 1) 集")
+        viewModel.showToast("正在切换至第 \(nextNumber) 集")
         Task { await viewModel.nextEpisode() }
     }
 
@@ -407,12 +454,16 @@ public struct TVPlayerView: View {
 
     private func nextFeedDrama() async -> Bool {
         guard let feedActions, feedActions.canGoNext, !isSwitchingFeed else { return false }
+        viewModel.prepareForSeamlessTransition()
         isSwitchingFeed = true
         let changed = await feedActions.onNext()
         isSwitchingFeed = false
-        if !changed && isPlayerPresented {
-            viewModel.setSceneActive(scenePhase == .active)
-            viewModel.showControls()
+        if !changed {
+            viewModel.cancelPreparedTransition()
+            if isPlayerPresented {
+                viewModel.setSceneActive(scenePhase == .active)
+                viewModel.showControls()
+            }
         }
         return changed
     }
@@ -426,6 +477,34 @@ public struct TVPlayerView: View {
         }
     }
 
+    private func handleWakeTouchTap() {
+        switch store.remoteTouchBehavior {
+        case .showControls:
+            showQuickSeekIndicator = false
+            viewModel.showControls()
+        case .controlProgress:
+            activateQuickSeekProgressPreview()
+        }
+    }
+
+    private func activateQuickSeekProgressPreview() {
+        if !showQuickSeekIndicator {
+            quickSeekTarget = viewModel.currentTime
+            quickSeekDelta = 0
+            withAnimation(.easeOut(duration: 0.15)) { showQuickSeekIndicator = true }
+        }
+        scheduleQuickSeekAutoHide()
+    }
+
+    private func scheduleQuickSeekAutoHide() {
+        quickSeekHideWorkItem?.cancel()
+        let workItem = DispatchWorkItem {
+            withAnimation(.easeInOut(duration: 0.25)) { showQuickSeekIndicator = false }
+        }
+        quickSeekHideWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8, execute: workItem)
+    }
+
     private func handleQuickSeek(by delta: Double) {
         let base = showQuickSeekIndicator ? quickSeekTarget : viewModel.currentTime
         let maxLimit = viewModel.duration > 0 ? viewModel.duration : 10000.0
@@ -437,18 +516,13 @@ public struct TVPlayerView: View {
         withAnimation(.easeOut(duration: 0.15)) { showQuickSeekIndicator = true }
         viewModel.seekTo(target: newTarget)
 
-        quickSeekHideWorkItem?.cancel()
-        let workItem = DispatchWorkItem {
-            withAnimation(.easeInOut(duration: 0.25)) { showQuickSeekIndicator = false }
-        }
-        quickSeekHideWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8, execute: workItem)
+        scheduleQuickSeekAutoHide()
     }
 
     private func handlePanBegan() {
-        guard !viewModel.isControlsVisible && !viewModel.isEpisodeDrawerVisible else { return }
-        initialScrubPosition = viewModel.currentTime
-        quickSeekTarget = viewModel.currentTime
+        guard viewModel.canHandlePicturePanGesture() else { return }
+        initialScrubPosition = showQuickSeekIndicator ? quickSeekTarget : viewModel.currentTime
+        quickSeekTarget = initialScrubPosition
         quickSeekDelta = 0
         isScrubbing = true
         quickSeekHideWorkItem?.cancel()
@@ -468,11 +542,14 @@ public struct TVPlayerView: View {
         isScrubbing = false
         viewModel.seekTo(target: quickSeekTarget)
 
-        quickSeekHideWorkItem?.cancel()
-        let workItem = DispatchWorkItem {
-            withAnimation(.easeInOut(duration: 0.25)) { showQuickSeekIndicator = false }
-        }
-        quickSeekHideWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8, execute: workItem)
+        scheduleQuickSeekAutoHide()
     }
+}
+
+#Preview {
+    TVPlayerView(
+        drama: Drama(id: "1", title: "测试短剧", cover: "", episodes: 20, tags: []),
+        episodes: [Episode(id: "1", title: "第 1 集", number: 1)]
+    )
+    .background(TVColors.background)
 }

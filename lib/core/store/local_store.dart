@@ -104,6 +104,7 @@ class LocalStore extends ChangeNotifier {
   DateTime _retryAfter = DateTime(2000);
   static const _keyPrivateSources = 'private_sources_set';
   final Set<String> _privateSources = {};
+  final Set<String> _unlockedPrivateSources = {};
 
   void _initialize() {
     try {
@@ -263,13 +264,36 @@ class LocalStore extends ChangeNotifier {
   /// 检查某数据源是否处于隐私模式。
   bool isPrivateSource(String sourceId) => _privateSources.contains(sourceId);
 
+  /// 检查某数据源在当前运行会话是否已解锁隐私校验。
+  bool isPrivateSourceUnlocked(String sourceId) =>
+      !_privateSources.contains(sourceId) ||
+      _unlockedPrivateSources.contains(sourceId);
+
+  /// 标记指定隐私数据源在本次运行会话已通过密码校验。
+  void markPrivateSourceUnlocked(String sourceId) {
+    if (_privateSources.contains(sourceId) &&
+        _unlockedPrivateSources.add(sourceId)) {
+      _notify();
+    }
+  }
+
+  /// 重新锁定全部隐私数据源，需重新输入密码才可切入。
+  void lockPrivateSources() {
+    if (_unlockedPrivateSources.isNotEmpty) {
+      _unlockedPrivateSources.clear();
+      _notify();
+    }
+  }
+
   /// 设置或取消某个数据源的隐私模式。
   Future<void> setSourcePrivate(String sourceId, bool isPrivate) =>
       _queue(() async {
         if (isPrivate) {
           _privateSources.add(sourceId);
+          _unlockedPrivateSources.add(sourceId);
         } else {
           _privateSources.remove(sourceId);
+          _unlockedPrivateSources.remove(sourceId);
         }
         await preferences.setStringList(
           _keyPrivateSources,
@@ -635,17 +659,25 @@ class LocalStore extends ChangeNotifier {
   bool get exportPosters => !locked && (_bool('exportPosters') ?? false);
   String get source {
     if (locked) return '';
+    final visible = sources;
+    if (visible.isEmpty) return '';
     final value = _string(_key('source')) ?? '';
-    if (value.isNotEmpty && sources.any((site) => site.id == value)) {
+    if (value.isNotEmpty &&
+        visible.any((site) => site.id == value) &&
+        isPrivateSourceUnlocked(value)) {
       return value;
     }
     final jsActive = JsSourceService.current?.activeSourceId;
     if (jsActive != null &&
         jsActive.isNotEmpty &&
-        sources.any((site) => site.id == jsActive)) {
+        visible.any((site) => site.id == jsActive) &&
+        isPrivateSourceUnlocked(jsActive)) {
       return jsActive;
     }
-    return sources.firstOrNull?.id ?? '';
+    final nonPrivate = visible
+        .where((site) => !isPrivateSource(site.id))
+        .firstOrNull;
+    return nonPrivate?.id ?? visible.first.id;
   }
 
   DownloadPreferences get downloadPreferences {
@@ -1138,21 +1170,31 @@ class LocalStore extends ChangeNotifier {
     });
   }
 
-  Future<void> clearHistory({String? targetSource}) {
-    if (_accountLibrary.active &&
-        (targetSource == null || targetSource == 'hongguo')) {
-      return Future.error(
-        const HongguoAccountFailure('账号历史请在红果 App 管理，本地旧记录会保留'),
-      );
+  bool isHistoryHidden(String id, {DateTime? watchedAt}) {
+    final deletedAt = _deletedHistory[id];
+    if (deletedAt == null) return false;
+    if (watchedAt != null &&
+        watchedAt.millisecondsSinceEpoch > deletedAt + 1000) {
+      return false;
     }
+    return true;
+  }
+
+  Future<void> clearHistory({
+    String? targetSource,
+    Iterable<String> extraDeletedIds = const [],
+  }) {
     final epoch = _epoch;
     return _queue(() async {
       if (locked || epoch != _epoch) return;
       final currentSource = targetSource ?? source;
       final entries = Map.of(_history);
-      final removedIds = <String>{};
+      final removedIds = <String>{...extraDeletedIds};
       final deleted = Map.of(_deletedHistory);
       final now = DateTime.now().millisecondsSinceEpoch;
+      for (final id in extraDeletedIds) {
+        if (id.isNotEmpty) deleted[id] = now;
+      }
       if (currentSource.isNotEmpty) {
         entries.removeWhere((id, entry) {
           if (_dramaSource(entry.drama) == currentSource) {
@@ -1178,7 +1220,11 @@ class LocalStore extends ChangeNotifier {
         await _commit(
           {_key('deletedHistory'): jsonEncode(deleted)},
           remove: [_key('history')],
-          clearSyncProgress: {..._history.keys, ...lanDocument.records.keys},
+          clearSyncProgress: {
+            ..._history.keys,
+            ...extraDeletedIds,
+            ...lanDocument.records.keys,
+          },
         );
       }
       _loadLibrary();
@@ -1186,18 +1232,26 @@ class LocalStore extends ChangeNotifier {
     });
   }
 
-  Future<void> removeHistory(String id) {
-    if (_accountLibrary.handles(id)) {
-      return Future.error(
-        const HongguoAccountFailure('账号历史暂不支持删除，请在红果 App 管理'),
-      );
-    }
+  Future<void> removeHistory(String id) => removeHistoryBatch([id]);
+
+  Future<void> removeHistoryBatch(Iterable<String> ids) {
+    final targetIds = ids.where((id) => id.isNotEmpty).toSet();
+    if (targetIds.isEmpty) return Future.value();
     final epoch = _epoch;
     return _queue(() async {
-      if (watched(id) == null || epoch != _epoch) return;
-      final entries = Map.of(_history)..remove(id);
-      final deleted = Map.of(_deletedHistory)
-        ..[id] = DateTime.now().millisecondsSinceEpoch;
+      if (locked || epoch != _epoch) return;
+      final entries = Map.of(_history);
+      final deleted = Map.of(_deletedHistory);
+      final now = DateTime.now().millisecondsSinceEpoch;
+      var changed = false;
+      for (final id in targetIds) {
+        if (entries.remove(id) != null) changed = true;
+        if (deleted[id] != now) {
+          deleted[id] = now;
+          changed = true;
+        }
+      }
+      if (!changed) return;
       await _commit(
         {
           _key('history'): jsonEncode(
@@ -1205,7 +1259,7 @@ class LocalStore extends ChangeNotifier {
           ),
           _key('deletedHistory'): jsonEncode(deleted),
         },
-        clearSyncProgress: {id},
+        clearSyncProgress: targetIds,
       );
       _loadLibrary();
       _notify();

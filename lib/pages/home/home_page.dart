@@ -41,18 +41,25 @@ import 'package:THLRedLook/views/home/home_app_bar_view.dart';
 import 'package:THLRedLook/core/js/js_source_service.dart';
 import 'package:THLRedLook/core/feed/video_feed_controller.dart';
 import 'package:THLRedLook/pages/feed/video_feed_page.dart';
+import 'package:THLRedLook/utils/privacy/privacy_lock_controller.dart';
+import 'package:THLRedLook/utils/privacy/privacy_vault_controller.dart';
+import 'package:THLRedLook/utils/theme/app_gradients.dart';
+import 'package:THLRedLook/views/privacy/vault_password_dialog.dart';
+import 'package:THLRedLook/views/privacy/vault_password_setup_dialog.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({
     super.key,
     required this.repository,
     required this.store,
+    this.privacyController,
     this.initialSearchVisible = false,
     this.initialSearchQuery = '',
     this.initialTab = 0,
   });
   final AppRepository repository;
   final LocalStore store;
+  final PrivacyLockController? privacyController;
   final bool initialSearchVisible;
   final String initialSearchQuery;
   final int initialTab;
@@ -334,10 +341,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final chosen = await showSourceSwitcherSheet(
       context,
       store: widget.store,
+      repository: widget.repository,
       currentSource: _source,
-      onSelect: (site) {
-        _changeSource(site);
-      },
     );
     if (chosen != null && mounted) {
       await _changeSource(chosen);
@@ -715,11 +720,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _allSources = allSources;
       _items = [];
       _hasMore = true;
+      _loading = true;
+      _loadingMore = false;
+      _categoriesError = null;
       _submittedQuery = '';
       _error = null;
     });
 
     try {
+      if (widget.store.isPrivateSource(source.id)) {
+        widget.store.markPrivateSourceUnlocked(source.id);
+      }
       if (widget.store.source != source.id ||
           widget.store.catalogView.allSources != allSources) {
         await saveUserChange(
@@ -934,6 +945,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           builder: (_) => SettingsScreen(
             repository: widget.repository,
             store: widget.store,
+            privacyController: widget.privacyController,
           ),
         ),
       );
@@ -942,7 +954,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     } else if (value == 'about') {
       Navigator.push(
         context,
-        MaterialPageRoute<void>(builder: (_) => AboutPage(store: widget.store)),
+        MaterialPageRoute<void>(
+          builder: (_) =>
+              AboutPage(store: widget.store, repository: widget.repository),
+        ),
       );
     }
   }
@@ -1183,11 +1198,95 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool get _supportsVipFilter => false;
   bool get _hideVip => _supportsVipFilter && widget.store.hideVip;
 
+  Future<void> _unlockCurrentPrivateSource() async {
+    final vaultController = PrivacyVaultController(widget.store.preferences);
+    try {
+      bool verified;
+      if (!vaultController.hasPassword) {
+        verified = await VaultPasswordSetupDialog.show(
+          context,
+          controller: vaultController,
+        );
+      } else {
+        verified = await VaultPasswordDialog.show(
+          context,
+          controller: vaultController,
+          title: '验证隐私数据源',
+          hint: '请输入隐私密码以访问「${_source.name}」',
+        );
+      }
+      if (!verified || !mounted) return;
+      widget.store.markPrivateSourceUnlocked(_source.id);
+      _loadCategories(force: true);
+      _load(force: true);
+    } finally {
+      vaultController.dispose();
+    }
+  }
+
+  Widget _buildLockedPrivateSourceView(BuildContext context) {
+    final theme = Theme.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              Icons.lock_outline_rounded,
+              size: 56,
+              color: AppColors.hongguoRed,
+            ),
+            const SizedBox(height: 16),
+            Text(
+              '「${_source.name}」为隐私数据源',
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.bold,
+              ),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              '当前会话尚未解锁该隐私数据源，请验证隐私密码或切换至其他数据源。',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 13, color: AppColors.grey),
+            ),
+            const SizedBox(height: 20),
+            Wrap(
+              spacing: 12,
+              runSpacing: 12,
+              alignment: WrapAlignment.center,
+              children: [
+                FilledButton.icon(
+                  key: const ValueKey('unlock-private-source-btn'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: AppColors.hongguoRed,
+                  ),
+                  onPressed: _unlockCurrentPrivateSource,
+                  icon: const Icon(Icons.lock_open_rounded, size: 18),
+                  label: const Text('验证密码进入'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _openSourceSwitcher,
+                  icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+                  label: const Text('切换数据源'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   List<Drama> get _visible {
     final query = _search.text.trim().toLowerCase();
     return sortCatalog(
       _items.where((drama) {
         if (!widget.store.allowsSource(drama.source)) return false;
+        if (!_searching && !_allSources && drama.source != _source.id) {
+          return false;
+        }
         if (!_searching &&
             _category.startsWith('local:') &&
             categoryName(drama.category) != _category.substring(6)) {
@@ -1225,7 +1324,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             gradient: isDark ? AppGradients.darkAtmosphere : null,
           ),
           child: Scaffold(
-            backgroundColor: Colors.transparent,
+            backgroundColor: AppColors.transparent,
             appBar: _tab == 0
                 ? HomeAppBarView(
                     selectionMode: _selectionMode,
@@ -1323,6 +1422,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                       ? _buildInitializingSourceView(context)
                                       : _hasNoSourcePlugins
                                       ? _buildEmptySourcePluginGuide(context)
+                                      : !widget.store.isPrivateSourceUnlocked(
+                                          _source.id,
+                                        )
+                                      ? _buildLockedPrivateSourceView(context)
                                       : _catalog(
                                           selectionInBody:
                                               desktop || television,
@@ -1365,6 +1468,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 ? SettingsScreen(
                                     repository: widget.repository,
                                     store: widget.store,
+                                    privacyController: widget.privacyController,
                                     embedded: true,
                                   )
                                 : const SizedBox.shrink(),

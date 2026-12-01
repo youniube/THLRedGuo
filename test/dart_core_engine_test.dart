@@ -392,7 +392,7 @@ globalThis.fetch = async function(url, options) {
       expect(activeRes['data']['active'], equals('hongguo'));
     });
 
-    test('3. 分类获取 (categories) 与官方找剧四分类验证', () async {
+    test('3. 分类获取 (categories) 包含官方找剧分类和新剧预约', () async {
       await engine.dispatch({
         'action': 'jsSource.load',
         'script': hongguoScript,
@@ -412,8 +412,9 @@ globalThis.fetch = async function(url, options) {
         'app:discover:playlet',
         'app:discover:motion_comic',
         'app:discover:ai_playlet',
+        'app:discover:subscribe',
       ]);
-      expect(names, ['全部', '真人剧', '漫剧', 'AI剧']);
+      expect(names, ['全部', '真人剧', '漫剧', 'AI剧', '新剧预约']);
     });
 
     test('4. 榜单配置 (rankingBoards) 验证', () async {

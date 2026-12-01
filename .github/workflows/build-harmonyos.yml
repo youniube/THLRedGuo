@@ -5,7 +5,6 @@ on:
     branches:
       - main
       - master
-      - dev
     tags:
       - 'v*'
     paths:
@@ -104,7 +103,7 @@ jobs:
   release-harmonyos:
     name: HarmonyOS HAP 产物自动发布至 GitHub Release
     needs: harmonyos
-    if: always() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_release)) && needs.harmonyos.result == 'success'
+    if: always() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_release)) && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.ref_type == 'tag') && needs.harmonyos.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

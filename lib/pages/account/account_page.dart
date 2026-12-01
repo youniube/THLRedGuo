@@ -13,9 +13,11 @@ import '../anchor/anchor_detail_page.dart';
 export 'qr_login_page.dart';
 import '../../core/account/hongguo_account_session.dart';
 import '../../core/account/hongguo_account_service.dart';
+import '../../core/account/hongguo_account_social.dart';
 import '../../core/bridge/core_bridge.dart';
 import '../../core/store/local_store.dart';
 import '../../models/catalog/models.dart';
+import '../../utils/privacy/privacy_vault_controller.dart';
 import '../../views/common/widgets.dart';
 
 class AccountScreen extends StatefulWidget {
@@ -65,17 +67,38 @@ class _AccountScreenState extends State<AccountScreen> {
         service.followingCreators(offset: offset, douyinOffset: douyin),
     keyOf: (row) => row.id,
   );
+  late final reservedComing =
+      HongguoCollectionController<HongguoSubscribeItem>(
+        session: account,
+        request: (offset, _) =>
+            service.subscribedDramas(offset: offset, isOnline: false),
+        keyOf: (row) => '${row.isOnline ? "on" : "pre"}:${row.id}',
+      );
+  late final reservedOnline = HongguoCollectionController<HongguoSubscribeItem>(
+    session: account,
+    request: (offset, _) =>
+        service.subscribedDramas(offset: offset, isOnline: true),
+    keyOf: (row) => '${row.isOnline ? "on" : "pre"}:${row.id}',
+  );
   final lists = <bool, List<WatchEntry>>{};
   final errors = <bool, String>{};
   final loading = <bool>{};
   late bool history = widget.initialHistory;
   late int _accountTab = widget.initialHistory ? 1 : 0;
+  bool _reserveOnlineTab = false;
+  bool _mutatingReserve = false;
+  bool _managingCloudHistory = false;
+  final Set<String> _selectedCloudHistoryIds = {};
+  late final PrivacyVaultController _vaultController = PrivacyVaultController(
+    widget.store.preferences,
+  );
   int revision = -1;
   @override
   void initState() {
     super.initState();
     account.addListener(_accountChanged);
     widget.store.addListener(_storeChanged);
+    _vaultController.addListener(_storeChanged);
     _sharedLibrary?.addListener(_libraryChanged);
     _accountChanged();
   }
@@ -151,8 +174,12 @@ class _AccountScreenState extends State<AccountScreen> {
   void dispose() {
     account.removeListener(_accountChanged);
     widget.store.removeListener(_storeChanged);
+    _vaultController.removeListener(_storeChanged);
+    _vaultController.dispose();
     liked.dispose();
     anchors.dispose();
+    reservedComing.dispose();
+    reservedOnline.dispose();
     _sharedLibrary?.removeListener(_libraryChanged);
     if (widget.service == null) {
       service.dispose();
@@ -255,13 +282,13 @@ class _AccountScreenState extends State<AccountScreen> {
                 ),
                 child: CircleAvatar(
                   radius: 18,
-                  backgroundColor: isDark ? const Color(0x1FFFFFFF) : scheme.surfaceContainerHigh,
+                  backgroundColor: isDark ? AppColors.white12 : scheme.surfaceContainerHigh,
                   foregroundImage: avatar,
                   onForegroundImageError: avatar == null ? null : (_, _) {},
                   child: Icon(
                     Icons.person,
                     size: 20,
-                    color: isDark ? Colors.white70 : scheme.onSurfaceVariant,
+                    color: isDark ? AppColors.white70 : scheme.onSurfaceVariant,
                   ),
                 ),
               ),
@@ -296,7 +323,7 @@ class _AccountScreenState extends State<AccountScreen> {
                             height: 4.5,
                             decoration: const BoxDecoration(
                               shape: BoxShape.circle,
-                              color: Color(0xFF4CAF50),
+                              color: AppColors.green,
                             ),
                           ),
                           const SizedBox(width: 3.5),
@@ -319,7 +346,7 @@ class _AccountScreenState extends State<AccountScreen> {
                 tooltip: '更多',
                 icon: Icon(
                   Icons.more_horiz_rounded,
-                  color: isDark ? Colors.white70 : scheme.onSurfaceVariant,
+                  color: isDark ? AppColors.white70 : scheme.onSurfaceVariant,
                 ),
                 onSelected: (action) {
                   if (action == 'scan') {
@@ -382,7 +409,7 @@ class _AccountScreenState extends State<AccountScreen> {
                 onPressed: _login,
                 style: FilledButton.styleFrom(
                   backgroundColor: AppColors.hongguoRed,
-                  foregroundColor: Colors.white,
+                  foregroundColor: AppColors.white,
                   padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                   minimumSize: const Size(0, 36),
                   shape: const StadiumBorder(),
@@ -417,16 +444,16 @@ class _AccountScreenState extends State<AccountScreen> {
                     height: 38,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
-                      color: isDark ? const Color(0x1FFFFFFF) : scheme.surfaceContainerHigh,
+                      color: isDark ? AppColors.white12 : scheme.surfaceContainerHigh,
                       border: Border.all(
-                        color: isDark ? const Color(0x26FFFFFF) : scheme.outlineVariant,
+                        color: isDark ? AppColors.white15 : scheme.outlineVariant,
                         width: 1,
                       ),
                     ),
                     child: Icon(
                       Icons.person_outline_rounded,
                       size: 20,
-                      color: isDark ? Colors.white70 : scheme.onSurfaceVariant,
+                      color: isDark ? AppColors.white70 : scheme.onSurfaceVariant,
                     ),
                   ),
                   const SizedBox(width: 12),
@@ -455,7 +482,7 @@ class _AccountScreenState extends State<AccountScreen> {
                   ),
                   Icon(
                     Icons.chevron_right_rounded,
-                    color: isDark ? Colors.white38 : scheme.outline,
+                    color: isDark ? AppColors.white38 : scheme.outline,
                     size: 18,
                   ),
                 ],
@@ -483,6 +510,7 @@ class _AccountScreenState extends State<AccountScreen> {
       if (isLogged) ...[
         (2, '点赞视频'),
         (3, '关注主播'),
+        (4, '我的预约'),
       ],
     ];
 
@@ -505,8 +533,10 @@ class _AccountScreenState extends State<AccountScreen> {
                       : widget.localLibraryBuilder(true);
                 } else if (_accountTab == 2) {
                   content = _likedVideosView();
-                } else {
+                } else if (_accountTab == 3) {
                   content = _followedAnchorsView();
+                } else {
+                  content = _reservationsView();
                 }
 
                 if (!wide) {
@@ -516,10 +546,10 @@ class _AccountScreenState extends State<AccountScreen> {
                         margin: const EdgeInsets.fromLTRB(16, 2, 16, 8),
                         padding: const EdgeInsets.all(3),
                         decoration: BoxDecoration(
-                          color: isDark ? const Color(0x0FFFFFFF) : scheme.surfaceContainerHighest,
+                          color: isDark ? AppColors.white06 : scheme.surfaceContainerHighest,
                           borderRadius: BorderRadius.circular(20),
                           border: Border.all(
-                            color: isDark ? const Color(0x14FFFFFF) : scheme.outlineVariant,
+                            color: isDark ? AppColors.white08 : scheme.outlineVariant,
                             width: 0.8,
                           ),
                         ),
@@ -541,6 +571,7 @@ class _AccountScreenState extends State<AccountScreen> {
                                   if (index == 1) _load(true);
                                   if (index == 2) liked.load();
                                   if (index == 3) anchors.load();
+                                  if (index == 4) _loadActiveReservations();
                                 },
                                 child: AnimatedContainer(
                                   duration: const Duration(milliseconds: 200),
@@ -552,14 +583,14 @@ class _AccountScreenState extends State<AccountScreen> {
                                         ? AppColors.hongguoRed.withValues(
                                             alpha: isDark ? 0.20 : 0.12,
                                           )
-                                        : Colors.transparent,
+                                        : AppColors.transparent,
                                     borderRadius: BorderRadius.circular(19),
                                     border: Border.all(
                                       color: selected
                                           ? AppColors.hongguoRed.withValues(
                                               alpha: isDark ? 0.55 : 0.40,
                                             )
-                                        : Colors.transparent,
+                                        : AppColors.transparent,
                                       width: 0.8,
                                     ),
                                   ),
@@ -567,15 +598,16 @@ class _AccountScreenState extends State<AccountScreen> {
                                   child: Text(
                                     label,
                                     maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
                                       fontSize: selected ? 12.5 : 12,
                                       fontWeight: selected
                                           ? FontWeight.bold
                                           : FontWeight.normal,
                                       color: selected
-                                          ? (isDark ? Colors.white : AppColors.hongguoRed)
+                                          ? (isDark ? AppColors.white : AppColors.hongguoRed)
                                           : (isDark
-                                              ? const Color(0x99FFFFFF)
+                                              ? AppColors.white60
                                               : scheme.onSurfaceVariant),
                                     ),
                                   ),
@@ -617,6 +649,7 @@ class _AccountScreenState extends State<AccountScreen> {
                                 if (index == 1) _load(true);
                                 if (index == 2) liked.load();
                                 if (index == 3) anchors.load();
+                                if (index == 4) _loadActiveReservations();
                               },
                               child: AnimatedContainer(
                                 duration: const Duration(milliseconds: 200),
@@ -629,14 +662,14 @@ class _AccountScreenState extends State<AccountScreen> {
                                       ? AppColors.hongguoRed.withValues(
                                           alpha: isDark ? 0.18 : 0.12,
                                         )
-                                      : Colors.transparent,
+                                      : AppColors.transparent,
                                   borderRadius: BorderRadius.circular(12),
                                   border: Border.all(
                                     color: selected
                                         ? AppColors.hongguoRed.withValues(
                                             alpha: isDark ? 0.45 : 0.40,
                                           )
-                                        : Colors.transparent,
+                                        : AppColors.transparent,
                                     width: 0.8,
                                   ),
                                 ),
@@ -648,7 +681,7 @@ class _AccountScreenState extends State<AccountScreen> {
                                       decoration: BoxDecoration(
                                         color: selected
                                             ? AppColors.hongguoRed
-                                            : Colors.transparent,
+                                            : AppColors.transparent,
                                         borderRadius: BorderRadius.circular(
                                           1.5,
                                         ),
@@ -663,9 +696,9 @@ class _AccountScreenState extends State<AccountScreen> {
                                             ? FontWeight.bold
                                             : FontWeight.normal,
                                         color: selected
-                                            ? (isDark ? Colors.white : AppColors.hongguoRed)
+                                            ? (isDark ? AppColors.white : AppColors.hongguoRed)
                                             : (isDark
-                                                ? const Color(0x8AFFFFFF)
+                                                ? AppColors.white54
                                                 : scheme.onSurfaceVariant),
                                       ),
                                     ),
@@ -686,6 +719,193 @@ class _AccountScreenState extends State<AccountScreen> {
           ),
         ],
       ),
+    );
+  }
+
+  void _loadActiveReservations({bool refresh = false}) {
+    final target = _reserveOnlineTab ? reservedOnline : reservedComing;
+    target.load(refresh: refresh);
+  }
+
+  Future<void> _removeReservation(HongguoSubscribeItem row) async {
+    if (_mutatingReserve) return;
+    final online = _reserveOnlineTab;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(online ? '移除预约记录' : '取消预约'),
+        content: Text(
+          online
+              ? '确认从“已上线预约”列表中移除《${row.title}》吗？'
+              : '确认取消《${row.title}》的新剧预约吗？',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('保留'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(online ? '移除' : '取消预约'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _mutatingReserve = true);
+    try {
+      if (!online) {
+        await service.setDramaSubscribed(row.drama, false);
+      } else {
+        await service.deleteSubscribedDramas([row.id], isOnline: true);
+      }
+      if (widget.service == null) {
+        HongguoAccountSocial.shared.markUnsubscribedIds([row.id]);
+      }
+      if (!mounted) return;
+      _loadActiveReservations(refresh: true);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(online ? '已移除预约记录' : '已取消预约')));
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('操作失败：$error')));
+    } finally {
+      if (mounted) setState(() => _mutatingReserve = false);
+    }
+  }
+
+  Widget _reservationsView() {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final activeController = _reserveOnlineTab
+        ? reservedOnline
+        : reservedComing;
+
+    Widget filterPill(String label, bool online, Key key) {
+      final selected = _reserveOnlineTab == online;
+      return ChoiceChip(
+        key: key,
+        label: Text(label),
+        selected: selected,
+        onSelected: (value) {
+          if (_reserveOnlineTab == online) return;
+          setState(() => _reserveOnlineTab = online);
+          _loadActiveReservations();
+        },
+        selectedColor: AppColors.hongguoRedWithAlpha(isDark ? 0.25 : 0.16),
+        side: BorderSide(
+          color: selected
+              ? AppColors.hongguoRed
+              : (isDark ? AppColors.darkBorder : scheme.outlineVariant),
+          width: 0.8,
+        ),
+        labelStyle: TextStyle(
+          fontSize: 12.5,
+          fontWeight: selected ? FontWeight.bold : FontWeight.normal,
+          color: selected
+              ? (isDark ? AppColors.white : AppColors.hongguoRed)
+              : scheme.onSurfaceVariant,
+        ),
+      );
+    }
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+          child: Row(
+            children: [
+              filterPill(
+                '待上线',
+                false,
+                const ValueKey('reserve-filter-upcoming'),
+              ),
+              const SizedBox(width: 8),
+              filterPill(
+                '已上线',
+                true,
+                const ValueKey('reserve-filter-online'),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: HongguoCollectionView<HongguoSubscribeItem>(
+            key: ValueKey(
+              'official-reserved-${_reserveOnlineTab ? "online" : "coming"}',
+            ),
+            controller: activeController,
+            name: _reserveOnlineTab ? 'reserved-online' : 'reserved-coming',
+            title: '红果账号 · 我的预约（${_reserveOnlineTab ? '已上线' : '待上线'}）',
+            emptyMessage: _reserveOnlineTab ? '暂无已上线的预约剧集' : '暂无待上线预约剧集',
+            localItems: const [],
+            itemKey: (row) => '${row.isOnline ? "on" : "pre"}:${row.id}',
+            sliver: (context, rows) => SliverPadding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
+              sliver: SliverLayoutBuilder(
+                builder: (context, constraints) {
+                  return SliverGrid(
+                    gridDelegate: compactDramaGridDelegate(
+                      context,
+                      constraints.crossAxisExtent,
+                    ),
+                    delegate: SliverChildBuilderDelegate((context, index) {
+                      final row = rows[index];
+                      final drama = row.drama;
+                      final rowKey = '${row.isOnline ? "on" : "pre"}:${row.id}';
+                      return Stack(
+                        children: [
+                          GestureDetector(
+                            onLongPress: () => _removeReservation(row),
+                            child: DramaTile(
+                              key: ValueKey('account-reserved-$rowKey'),
+                              heroTag: 'account-reserved-cover-$rowKey',
+                              drama: drama,
+                              repository: widget.repository,
+                              subtitle: row.subtitle.isNotEmpty
+                                  ? row.subtitle
+                                  : (drama.onlineDate.isNotEmpty
+                                        ? '预计 ${drama.onlineDate}'
+                                        : drama.releaseLabel),
+                              compact: true,
+                              onTap: () => widget.onOpen(drama),
+                            ),
+                          ),
+                          Positioned(
+                            top: 6,
+                            right: 6,
+                            child: Material(
+                              color: Colors.black54,
+                              shape: const CircleBorder(),
+                              child: InkWell(
+                                key: ValueKey('remove-reserve-$rowKey'),
+                                customBorder: const CircleBorder(),
+                                onTap: () => _removeReservation(row),
+                                child: const Padding(
+                                  padding: EdgeInsets.all(5),
+                                  child: Icon(
+                                    Icons.close_rounded,
+                                    size: 14,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+                    }, childCount: rows.length),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -804,7 +1024,7 @@ class _AccountScreenState extends State<AccountScreen> {
                   trailing: Icon(
                     Icons.chevron_right_rounded,
                     size: 18,
-                    color: isDark ? Colors.white38 : scheme.outline,
+                    color: isDark ? AppColors.white38 : scheme.outline,
                   ),
                   onTap: () async {
                     var changed = false;
@@ -833,12 +1053,133 @@ class _AccountScreenState extends State<AccountScreen> {
     );
   }
 
+  Future<void> _removeSingleCloudHistory(WatchEntry entry) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('删除这条观看记录？'),
+        content: Text(
+          '确定从历史记录中删除《${entry.drama.title}》吗？（红果账号云端暂不支持接口级清空，本机将隐藏该条直至您再次观看）',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      await saveUserChange(
+        context,
+        () => widget.store.removeHistory(entry.drama.id),
+      );
+      if (mounted) {
+        setState(() => _selectedCloudHistoryIds.remove(entry.drama.id));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('已删除《${entry.drama.title}》观看记录'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _removeSelectedCloudHistory() async {
+    final ids = _selectedCloudHistoryIds.toList();
+    if (ids.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('删除选中的 ${ids.length} 条记录？'),
+        content: const Text('确定从本机历史记录中删除所选剧集吗？重新观看后会自动恢复。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      await saveUserChange(
+        context,
+        () => widget.store.removeHistoryBatch(ids),
+      );
+      if (mounted) {
+        setState(() {
+          _selectedCloudHistoryIds.clear();
+          _managingCloudHistory = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _clearCloudHistory(List<WatchEntry> visibleEntries) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('清空观看记录？'),
+        content: const Text('这会清除本地进度并隐藏当前账号历史记录，重新观看对应短剧后会再次显示。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('清空'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      final cloudIds = visibleEntries.map((e) => e.drama.id).toList();
+      await saveUserChange(
+        context,
+        () => widget.store.clearHistory(
+          targetSource: widget.store.source,
+          extraDeletedIds: cloudIds,
+        ),
+      );
+      if (mounted) {
+        setState(() {
+          _selectedCloudHistoryIds.clear();
+          _managingCloudHistory = false;
+        });
+      }
+    }
+  }
+
   Widget _cloudLibrary(bool tabHistory) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
 
-    final entries = lists[tabHistory] ?? const <WatchEntry>[];
+    final rawEntries = lists[tabHistory] ?? const <WatchEntry>[];
+    final entries = rawEntries.where((entry) {
+      if (_vaultController.isInVault(entry.drama.id)) return false;
+      if (tabHistory && widget.store.isPrivateSource(entry.drama.source)) {
+        return false;
+      }
+      if (tabHistory &&
+          widget.store.isHistoryHidden(
+            entry.drama.id,
+            watchedAt: entry.updatedAt,
+          )) {
+        return false;
+      }
+      return true;
+    }).toList();
     return Column(
       children: [
         Padding(
@@ -855,6 +1196,35 @@ class _AccountScreenState extends State<AccountScreen> {
                   ),
                 ),
               ),
+              if (tabHistory && entries.isNotEmpty) ...[
+                TextButton(
+                  key: const ValueKey('account-history-manage-toggle'),
+                  onPressed: () => setState(() {
+                    _managingCloudHistory = !_managingCloudHistory;
+                    if (!_managingCloudHistory) {
+                      _selectedCloudHistoryIds.clear();
+                    }
+                  }),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  child: Text(_managingCloudHistory ? '完成' : '管理'),
+                ),
+                IconButton(
+                  key: const ValueKey('account-history-clear-all'),
+                  tooltip: '清空历史记录',
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                  padding: EdgeInsets.zero,
+                  onPressed: () => _clearCloudHistory(entries),
+                  icon: Icon(
+                    Icons.delete_outline_rounded,
+                    size: 18,
+                    color: isDark ? AppColors.white70 : scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
               IconButton(
                 key: const Key('account-library-refresh'),
                 tooltip: '刷新列表',
@@ -867,12 +1237,45 @@ class _AccountScreenState extends State<AccountScreen> {
                 icon: Icon(
                   Icons.refresh,
                   size: 18,
-                  color: isDark ? Colors.white70 : scheme.onSurfaceVariant,
+                  color: isDark ? AppColors.white70 : scheme.onSurfaceVariant,
                 ),
               ),
             ],
           ),
         ),
+        if (tabHistory && _managingCloudHistory && entries.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+            child: Row(
+              children: [
+                TextButton(
+                  onPressed: () => setState(() {
+                    if (_selectedCloudHistoryIds.length == entries.length) {
+                      _selectedCloudHistoryIds.clear();
+                    } else {
+                      _selectedCloudHistoryIds
+                        ..clear()
+                        ..addAll(entries.map((e) => e.drama.id));
+                    }
+                  }),
+                  child: Text(
+                    _selectedCloudHistoryIds.length == entries.length
+                        ? '取消全选'
+                        : '全选',
+                  ),
+                ),
+                const Spacer(),
+                FilledButton.tonalIcon(
+                  key: const ValueKey('account-history-delete-selected'),
+                  onPressed: _selectedCloudHistoryIds.isEmpty
+                      ? null
+                      : _removeSelectedCloudHistory,
+                  icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                  label: Text('删除选中 (${_selectedCloudHistoryIds.length})'),
+                ),
+              ],
+            ),
+          ),
         if (loading.contains(tabHistory)) const LinearProgressIndicator(),
         if (errors[tabHistory] != null)
           Padding(
@@ -926,12 +1329,57 @@ class _AccountScreenState extends State<AccountScreen> {
                       itemCount: entries.length,
                       itemBuilder: (_, index) {
                         final entry = entries[index];
+                        final selecting = tabHistory && _managingCloudHistory;
+                        final selected =
+                            _selectedCloudHistoryIds.contains(entry.drama.id);
                         return DramaTile(
                           key: ValueKey('account-card-${entry.drama.id}'),
                           drama: entry.drama,
                           repository: widget.repository,
                           compact: true,
-                          onTap: () => widget.onOpen(entry.drama),
+                          selected: selecting ? selected : null,
+                          onTap: selecting
+                              ? () => setState(() {
+                                  if (selected) {
+                                    _selectedCloudHistoryIds.remove(
+                                      entry.drama.id,
+                                    );
+                                  } else {
+                                    _selectedCloudHistoryIds.add(
+                                      entry.drama.id,
+                                    );
+                                  }
+                                })
+                              : () => widget.onOpen(entry.drama),
+                          onLongPress: tabHistory && !selecting
+                              ? () => setState(() {
+                                  _managingCloudHistory = true;
+                                  _selectedCloudHistoryIds.add(entry.drama.id);
+                                })
+                              : null,
+                          actions: tabHistory && !selecting
+                              ? IconButton.filledTonal(
+                                  key: ValueKey(
+                                    'account-delete-history-${entry.drama.id}',
+                                  ),
+                                  tooltip: '删除观看记录',
+                                  onPressed: () => unawaited(
+                                    _removeSingleCloudHistory(entry),
+                                  ),
+                                  icon: const Icon(
+                                    Icons.delete_outline_rounded,
+                                    size: 18,
+                                  ),
+                                  style: IconButton.styleFrom(
+                                    backgroundColor:
+                                        AppColors.blackWithAlpha(0.64),
+                                    foregroundColor: AppColors.white,
+                                    minimumSize: const Size(36, 36),
+                                    padding: const EdgeInsets.all(6),
+                                    visualDensity: VisualDensity.compact,
+                                  ),
+                                )
+                              : null,
                           subtitle: tabHistory
                               ? '第 ${entry.episode} 集 · ${formatPosition(entry.position)}'
                               : '账号追剧',

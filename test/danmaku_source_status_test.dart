@@ -425,7 +425,7 @@ void main() {
       );
       await _settle(tester);
       final entry = find.byKey(const ValueKey('settings-danmaku-display'));
-      await tester.ensureVisible(entry);
+      await tester.scrollUntilVisible(entry, 160);
       await _settle(tester);
       await tester.tap(entry);
       await _settle(tester);
@@ -440,7 +440,7 @@ void main() {
       await _settle(tester);
       expect(find.textContaining('不透明度 40%'), findsOneWidget);
       final advanced = find.byKey(const ValueKey('settings-danmaku-advanced'));
-      await tester.ensureVisible(advanced);
+      await tester.scrollUntilVisible(advanced, 160);
       await _settle(tester);
       await tester.tap(advanced);
       await _settle(tester);
@@ -474,7 +474,7 @@ void main() {
       );
       await _settle(tester);
       final entry = find.byKey(const ValueKey('settings-external-danmaku'));
-      await tester.ensureVisible(entry);
+      await tester.scrollUntilVisible(entry, 160);
       await _settle(tester);
       await tester.tap(entry);
       await _settle(tester);

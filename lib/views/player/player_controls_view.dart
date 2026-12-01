@@ -7,10 +7,10 @@ import 'package:THLRedLook/utils/theme/app_colors.dart';
 import 'package:THLRedLook/utils/screen/app_layout.dart';
 import 'package:THLRedLook/core/player/player_interactions.dart';
 import 'package:THLRedLook/core/enhancement/video_enhancement.dart';
-import 'package:THLRedLook/views/common/widgets.dart';
 import 'package:THLRedLook/views/player/player_bottom_bar_view.dart';
 import 'package:THLRedLook/views/player/player_center_view.dart';
 import 'package:THLRedLook/views/player/player_danmaku_button_view.dart';
+import 'package:THLRedLook/views/player/player_gesture_hud_overlay.dart';
 import 'package:THLRedLook/views/player/player_top_bar_view.dart';
 
 /// 播放器主控制覆盖层（聚合手势、自动隐藏、顶栏、底栏、居中动作与弹幕）
@@ -23,6 +23,8 @@ class PlayerControls extends StatefulWidget {
     required this.fullscreen,
     required this.showOnPlaybackReady,
     required this.onFullscreen,
+    this.desktopFullscreen = false,
+    this.onDesktopFullscreen,
     required this.onBack,
     required this.onPrevious,
     required this.onNext,
@@ -45,11 +47,15 @@ class PlayerControls extends StatefulWidget {
     this.onDanmakuSettings,
     this.onRetryDanmaku,
     this.onPush,
+    this.onCast,
+    this.casting = false,
     this.onPictureInPicture,
     this.onRoutes,
     this.pictureInPictureRequested = false,
     this.playbackRequested,
     this.enhancement,
+    this.backgroundAudio = false,
+    this.onToggleBackgroundAudio,
   });
 
   final Player player;
@@ -59,6 +65,8 @@ class PlayerControls extends StatefulWidget {
   final bool fullscreen;
   final bool showOnPlaybackReady;
   final VoidCallback onFullscreen;
+  final bool desktopFullscreen;
+  final VoidCallback? onDesktopFullscreen;
   final VoidCallback onBack;
   final VoidCallback? onPrevious;
   final VoidCallback? onNext;
@@ -81,10 +89,14 @@ class PlayerControls extends StatefulWidget {
   final Future<void> Function()? onDanmakuSettings;
   final Future<void> Function()? onRetryDanmaku;
   final Future<void> Function()? onPush;
+  final Future<void> Function()? onCast;
+  final bool casting;
   final Future<void> Function()? onPictureInPicture;
   final Future<void> Function()? onRoutes;
   final bool pictureInPictureRequested;
   final VideoEnhancementController? enhancement;
+  final bool backgroundAudio;
+  final VoidCallback? onToggleBackgroundAudio;
 
   @override
   State<PlayerControls> createState() => _PlayerControlsState();
@@ -232,8 +244,11 @@ class _PlayerControlsState extends State<PlayerControls> {
                 key: const ValueKey('player-gesture-surface'),
                 behavior: HitTestBehavior.opaque,
                 onPointerSignal: (event) {
-                  if (event is PointerScrollEvent && AppLayout.isDesktop(context)) {
-                    widget.interactions.handleScrollVolume(event.scrollDelta.dy);
+                  if (event is PointerScrollEvent &&
+                      AppLayout.isDesktop(context)) {
+                    widget.interactions.handleScrollVolume(
+                      event.scrollDelta.dy,
+                    );
                   }
                 },
                 onPointerDown: (event) {
@@ -310,6 +325,10 @@ class _PlayerControlsState extends State<PlayerControls> {
                         compact: compact,
                         onBack: widget.onBack,
                         onFullscreen: widget.onFullscreen,
+                        casting: widget.casting,
+                        onCast: widget.onCast != null
+                            ? () => _panel(widget.onCast!)
+                            : null,
                       ),
 
                       // 中央大播放/切集控制
@@ -347,311 +366,82 @@ class _PlayerControlsState extends State<PlayerControls> {
                         ),
 
                       // 底部控制与进度条
-                      PlayerBottomBarView(
-                        constraints: constraints,
-                        fullscreen: widget.fullscreen,
-                        swipeEnabled: widget.swipeEnabled,
-                        enabled: widget.enabled,
-                        speed: widget.speed,
-                        qualityLabel: widget.qualityLabel,
-                        duration: duration,
-                        position: position,
-                        buffered: buffered,
-                        seekValue: _seekValue,
-                        volume: state.volume,
-                        onVolumeChange: widget.enabled
-                            ? (val) {
-                                widget.interactions.setVolumeDirect(val);
-                                _show();
-                              }
-                            : null,
-                        onToggleMute: widget.enabled
-                            ? () {
-                                widget.interactions.toggleMute();
-                                _show();
-                              }
-                            : null,
-                        onSpeed: () => _panel(widget.onSpeed),
-                        onQuality: () => _panel(widget.onQuality),
-                        onRoutes: widget.onRoutes != null
-                            ? () => _panel(widget.onRoutes!)
-                            : null,
-                        onFullscreen: widget.onFullscreen,
-                        onEpisodes: () => _panel(widget.onEpisodes),
-                        onComments: widget.onComments != null
-                            ? () => _panel(widget.onComments!)
-                            : null,
-                        onPush: widget.onPush != null
-                            ? () => _panel(widget.onPush!)
-                            : null,
-                        onPictureInPicture: widget.onPictureInPicture != null
-                            ? () => _panel(widget.onPictureInPicture!)
-                            : null,
-                        pictureInPictureRequested:
-                            widget.pictureInPictureRequested,
-                        onSeekStart: (_) {
-                          _hideTimer?.cancel();
-                        },
-                        onSeekChange: (val) {
-                          _hideTimer?.cancel();
-                          setState(() => _seekValue = val);
-                        },
-                        onSeekEnd: (val) {
-                          _seekTo(Duration(milliseconds: (val * 1000).toInt()));
-                          setState(() => _seekValue = null);
-                          _scheduleHide();
-                        },
+                      AnimatedSlide(
+                        offset: _visible ? Offset.zero : const Offset(0, 0.4),
+                        duration: const Duration(milliseconds: 200),
+                        curve: Curves.easeInOut,
+                        child: PlayerBottomBarView(
+                          constraints: constraints,
+                          fullscreen: widget.fullscreen,
+                          swipeEnabled: widget.swipeEnabled,
+                          enabled: widget.enabled,
+                          speed: widget.speed,
+                          qualityLabel: widget.qualityLabel,
+                          duration: duration,
+                          position: position,
+                          buffered: buffered,
+                          seekValue: _seekValue,
+                          volume: state.volume,
+                          backgroundAudio: widget.backgroundAudio,
+                          onToggleBackgroundAudio:
+                              widget.onToggleBackgroundAudio,
+                          onDismiss: _hide,
+                          onVolumeChange: widget.enabled
+                              ? (val) {
+                                  widget.interactions.setVolumeDirect(val);
+                                  _show();
+                                }
+                              : null,
+                          onToggleMute: widget.enabled
+                              ? () {
+                                  widget.interactions.toggleMute();
+                                  _show();
+                                }
+                              : null,
+                          onSpeed: () => _panel(widget.onSpeed),
+                          onQuality: () => _panel(widget.onQuality),
+                          onRoutes: widget.onRoutes != null
+                              ? () => _panel(widget.onRoutes!)
+                              : null,
+                          onFullscreen: widget.onFullscreen,
+                          desktopFullscreen: widget.desktopFullscreen,
+                          onDesktopFullscreen: widget.onDesktopFullscreen,
+                          onEpisodes: () => _panel(widget.onEpisodes),
+                          onComments: widget.onComments != null
+                              ? () => _panel(widget.onComments!)
+                              : null,
+                          onPush: widget.onPush != null
+                              ? () => _panel(widget.onPush!)
+                              : null,
+                          onPictureInPicture: widget.onPictureInPicture != null
+                              ? () => _panel(widget.onPictureInPicture!)
+                              : null,
+                          pictureInPictureRequested:
+                              widget.pictureInPictureRequested,
+                          onSeekStart: (_) {
+                            _hideTimer?.cancel();
+                          },
+                          onSeekChange: (val) {
+                            _hideTimer?.cancel();
+                            setState(() => _seekValue = val);
+                          },
+                          onSeekEnd: (val) {
+                            _seekTo(
+                              Duration(milliseconds: (val * 1000).toInt()),
+                            );
+                            setState(() => _seekValue = null);
+                            _scheduleHide();
+                          },
+                        ),
                       ),
                     ],
                   ),
                 ),
               ),
-              _GestureHudOverlay(interactions: widget.interactions),
+              PlayerGestureHudOverlay(interactions: widget.interactions),
             ],
           );
         },
-      ),
-    );
-  }
-}
-
-class _GestureHudOverlay extends StatelessWidget {
-  const _GestureHudOverlay({required this.interactions});
-
-  final PlayerInteractions interactions;
-
-  @override
-  Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: interactions,
-      builder: (context, _) {
-        final hud = interactions.hudState;
-        if (hud.type == SwipeAction.none) {
-          return const SizedBox.shrink();
-        }
-
-        return IgnorePointer(
-          child: Center(
-            child: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 150),
-              child: hud.type == SwipeAction.seek
-                  ? _buildSeekCard(hud)
-                  : hud.type == SwipeAction.brightness
-                  ? _buildBrightnessCard(hud)
-                  : hud.type == SwipeAction.volume
-                  ? _buildVolumeCard(hud)
-                  : const SizedBox.shrink(),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _buildSeekCard(GestureHudState hud) {
-    final isForward = hud.deltaSeconds >= 0;
-    final totalSec = hud.duration.inSeconds.toDouble();
-    final posSec = hud.position.inSeconds.toDouble().clamp(
-      0.0,
-      totalSec > 0 ? totalSec : 0.0,
-    );
-    final ratio = totalSec > 0 ? (posSec / totalSec).clamp(0.0, 1.0) : 0.0;
-    final sign = hud.deltaSeconds > 0 ? '+' : '';
-
-    return Container(
-      key: const ValueKey('seek-hud-card'),
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-      decoration: BoxDecoration(
-        color: AppColors.playerGestureHudBackground,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: AppColors.playerGestureHudBorder, width: 0.5),
-        boxShadow: const [
-          BoxShadow(
-            color: AppColors.playerGestureHudShadow,
-            blurRadius: 16,
-            offset: Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                isForward
-                    ? Icons.fast_forward_rounded
-                    : Icons.fast_rewind_rounded,
-                color: AppColors.white,
-                size: 28,
-              ),
-              const SizedBox(width: 8),
-              Text(
-                '$sign${hud.deltaSeconds}s',
-                style: const TextStyle(
-                  color: AppColors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: 0.5,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                formatPosition(posSec),
-                style: const TextStyle(
-                  color: AppColors.playerGestureHudHighlight,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              Text(
-                ' / ${formatPosition(totalSec)}',
-                style: const TextStyle(
-                  color: AppColors.playerGestureHudTextSecondary,
-                  fontSize: 14,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          SizedBox(
-            width: 140,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(2),
-              child: LinearProgressIndicator(
-                value: ratio,
-                minHeight: 3.5,
-                backgroundColor: AppColors.playerGestureHudTrack,
-                valueColor: const AlwaysStoppedAnimation<Color>(
-                  AppColors.playerGestureHudHighlight,
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildBrightnessCard(GestureHudState hud) {
-    final percent = (hud.value * 100).round().clamp(0, 100);
-    return Container(
-      key: const ValueKey('brightness-hud-card'),
-      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-      decoration: BoxDecoration(
-        color: AppColors.playerGestureHudBackground,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: AppColors.playerGestureHudBorder, width: 0.5),
-        boxShadow: const [
-          BoxShadow(
-            color: AppColors.playerGestureHudShadow,
-            blurRadius: 16,
-            offset: Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            hud.value > 0.5
-                ? Icons.brightness_7_rounded
-                : Icons.brightness_medium_rounded,
-            color: AppColors.white,
-            size: 26,
-          ),
-          const SizedBox(height: 6),
-          Text(
-            '$percent%',
-            style: const TextStyle(
-              color: AppColors.white,
-              fontSize: 14,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const SizedBox(height: 8),
-          SizedBox(
-            width: 90,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(2),
-              child: LinearProgressIndicator(
-                value: hud.value.clamp(0.0, 1.0),
-                minHeight: 3.5,
-                backgroundColor: AppColors.playerGestureHudTrack,
-                valueColor: const AlwaysStoppedAnimation<Color>(
-                  AppColors.white,
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildVolumeCard(GestureHudState hud) {
-    final percent = (hud.value * 100).round().clamp(0, 100);
-    final IconData icon;
-    if (percent == 0) {
-      icon = Icons.volume_off_rounded;
-    } else if (percent < 30) {
-      icon = Icons.volume_mute_rounded;
-    } else if (percent < 70) {
-      icon = Icons.volume_down_rounded;
-    } else {
-      icon = Icons.volume_up_rounded;
-    }
-
-    return Container(
-      key: const ValueKey('volume-hud-card'),
-      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-      decoration: BoxDecoration(
-        color: AppColors.playerGestureHudBackground,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: AppColors.playerGestureHudBorder, width: 0.5),
-        boxShadow: const [
-          BoxShadow(
-            color: AppColors.playerGestureHudShadow,
-            blurRadius: 16,
-            offset: Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, color: AppColors.white, size: 26),
-          const SizedBox(height: 6),
-          Text(
-            percent == 0 ? '静音' : '$percent%',
-            style: const TextStyle(
-              color: AppColors.white,
-              fontSize: 14,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const SizedBox(height: 8),
-          SizedBox(
-            width: 90,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(2),
-              child: LinearProgressIndicator(
-                value: hud.value.clamp(0.0, 1.0),
-                minHeight: 3.5,
-                backgroundColor: AppColors.playerGestureHudTrack,
-                valueColor: const AlwaysStoppedAnimation<Color>(
-                  AppColors.white,
-                ),
-              ),
-            ),
-          ),
-        ],
       ),
     );
   }

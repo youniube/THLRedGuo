@@ -117,10 +117,10 @@ public struct TVDanmakuView: View {
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { context in
             let origin = CGPoint(x: 8, y: 4)
-            let outline = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: UIColor.black])
+            let outline = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: TVColors.uiBlack])
             if drawsShadow {
                 context.cgContext.saveGState()
-                context.cgContext.setShadow(offset: CGSize(width: 0, height: 1.5), blur: 3, color: UIColor.black.withAlphaComponent(0.8).cgColor)
+                context.cgContext.setShadow(offset: CGSize(width: 0, height: 1.5), blur: 3, color: TVColors.uiBlack.withAlphaComponent(0.8).cgColor)
                 outline.draw(at: origin)
                 context.cgContext.restoreGState()
             }

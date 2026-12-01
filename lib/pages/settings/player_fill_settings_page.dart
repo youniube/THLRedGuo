@@ -4,8 +4,11 @@ import 'package:flutter/material.dart';
 
 import 'package:THLRedLook/core/player/playback_preferences.dart';
 import 'package:THLRedLook/core/store/local_store.dart';
+import 'package:THLRedLook/utils/screen/app_layout.dart';
 import 'package:THLRedLook/utils/theme/app_colors.dart';
 import 'package:THLRedLook/views/common/widgets.dart';
+import 'package:THLRedLook/utils/theme/app_gradients.dart';
+import 'package:THLRedLook/views/settings/settings_radio_tile.dart';
 
 /// 播放器视口默认填充样式设置子页面
 class PlayerFillSettingsPage extends StatelessWidget {
@@ -28,6 +31,7 @@ class PlayerFillSettingsPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
+    final isTv = AppLayout.isTelevision(context);
 
     return ListenableBuilder(
       listenable: store,
@@ -79,61 +83,30 @@ class PlayerFillSettingsPage extends StatelessWidget {
                   ),
                 };
 
-                return Card(
+                return SettingsRadioTile(
                   key: ValueKey('fill-style-option-${style.name}'),
-                  elevation: 0,
-                  margin: const EdgeInsets.only(bottom: 10),
-                  color: isSelected
-                      ? (isDark ? AppColors.darkSurfaceHighest : AppColors.accentSubtle12)
-                      : (isDark ? AppColors.darkCard : AppColors.greyLight),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    side: isSelected
-                        ? const BorderSide(color: AppColors.hongguoRed, width: 1.5)
-                        : BorderSide.none,
+                  autofocus: isTv && isSelected,
+                  selected: isSelected,
+                  leading: CircleAvatar(
+                    backgroundColor: isSelected
+                        ? AppColors.hongguoRed
+                        : (isDark ? AppColors.darkSurfaceHighest : AppColors.greyLight),
+                    child: Icon(
+                      icon,
+                      color: isSelected ? AppColors.white : theme.iconTheme.color,
+                      size: 22,
+                    ),
                   ),
-                  child: ListTile(
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                    leading: CircleAvatar(
-                      backgroundColor: isSelected
-                          ? AppColors.hongguoRed
-                          : (isDark ? AppColors.darkSurfaceHighest : AppColors.greyLight),
-                      child: Icon(
-                        icon,
-                        color: isSelected ? AppColors.white : theme.iconTheme.color,
-                        size: 22,
-                      ),
-                    ),
-                    title: Text(
-                      style.label,
-                      style: TextStyle(
-                        fontWeight: isSelected ? FontWeight.bold : FontWeight.w600,
-                        color: isSelected ? AppColors.hongguoRed : null,
-                      ),
-                    ),
-                    subtitle: Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Text(
-                        subtitle,
-                        style: theme.textTheme.bodySmall,
-                      ),
-                    ),
-                    trailing: isSelected
-                        ? const Icon(
-                            Icons.check_circle_rounded,
-                            color: AppColors.hongguoRed,
-                            size: 22,
-                          )
-                        : null,
-                    onTap: () async {
-                      if (currentStyle == style) return;
-                      final updated = store.playbackPreferences.copyWith(fillStyle: style);
-                      await saveUserChange(
-                        context,
-                        () => store.setPlaybackPreferences(updated),
-                      );
-                    },
-                  ),
+                  title: Text(style.label),
+                  subtitle: Text(subtitle),
+                  onTap: () async {
+                    if (currentStyle == style) return;
+                    final updated = store.playbackPreferences.copyWith(fillStyle: style);
+                    await saveUserChange(
+                      context,
+                      () => store.setPlaybackPreferences(updated),
+                    );
+                  },
                 );
               }),
             ],
@@ -158,7 +131,7 @@ class PlayerFillSettingsPage extends StatelessWidget {
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(20),
               border: Border.all(
-                color: isDark ? const Color(0x33FFFFFF) : const Color(0x1F000000),
+                color: isDark ? AppColors.white20 : AppColors.black12,
                 width: 1,
               ),
               boxShadow: [
@@ -187,11 +160,7 @@ class PlayerFillSettingsPage extends StatelessWidget {
                         gradient: const LinearGradient(
                           begin: Alignment.topCenter,
                           end: Alignment.bottomCenter,
-                          colors: [
-                            Color(0xFF3A2420),
-                            Color(0xFF221411),
-                            Color(0xFF140B09),
-                          ],
+                          colors: AppGradients.playerFillThemeDarkColors,
                         ),
                         border: Border.all(
                           color: AppColors.whiteWithAlpha(0.25),
@@ -326,11 +295,7 @@ class PlayerFillSettingsPage extends StatelessWidget {
                 gradient: LinearGradient(
                   begin: Alignment.topLeft,
                   end: Alignment.bottomRight,
-                  colors: [
-                    Color(0xFF8B2500),
-                    Color(0xFF5E1914),
-                    Color(0xFF1E0807),
-                  ],
+                  colors: AppGradients.playerFillThemePosterColors,
                 ),
               ),
             ),

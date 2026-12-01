@@ -5,6 +5,12 @@ import 'package:flutter/widget_previews.dart';
 
 import 'package:THLRedLook/utils/theme/app_colors.dart';
 
+class FeedChromeVisibilityNotification extends Notification {
+  const FeedChromeVisibilityNotification(this.visible);
+
+  final bool visible;
+}
+
 class FeedPlayerOverlay extends StatefulWidget {
   const FeedPlayerOverlay({
     super.key,
@@ -21,7 +27,7 @@ class FeedPlayerOverlay extends StatefulWidget {
     required this.onSeek,
     required this.onFavorite,
     required this.onEpisodes,
-    required this.onOpenFull,
+    this.onOpenFull,
     required this.onSettings,
     this.onDanmaku,
     this.fullscreen = false,
@@ -31,6 +37,9 @@ class FeedPlayerOverlay extends StatefulWidget {
     this.onLike,
     this.liked = false,
     this.onOpenAnchorDetail,
+    this.anchorName = '',
+    this.anchorFollowed = false,
+    this.onToggleFollowAnchor,
   });
 
   final String title;
@@ -56,6 +65,9 @@ class FeedPlayerOverlay extends StatefulWidget {
   final VoidCallback? onLike;
   final bool liked;
   final VoidCallback? onOpenAnchorDetail;
+  final String anchorName;
+  final bool anchorFollowed;
+  final VoidCallback? onToggleFollowAnchor;
 
   @override
   State<FeedPlayerOverlay> createState() => _FeedPlayerOverlayState();
@@ -68,6 +80,7 @@ class _FeedPlayerOverlayState extends State<FeedPlayerOverlay> {
   @override
   void initState() {
     super.initState();
+    _notifyVisibility();
     _scheduleHide();
   }
 
@@ -78,9 +91,21 @@ class _FeedPlayerOverlayState extends State<FeedPlayerOverlay> {
         widget.enabled != oldWidget.enabled ||
         widget.fullscreen != oldWidget.fullscreen ||
         widget.panelOpen != oldWidget.panelOpen) {
-      _visible = true;
+      if (!_visible) {
+        _visible = true;
+        _notifyVisibility();
+      }
       _scheduleHide();
     }
+  }
+
+  void _notifyVisibility() {
+    final visible = _visible;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && visible == _visible) {
+        FeedChromeVisibilityNotification(visible).dispatch(context);
+      }
+    });
   }
 
   void _scheduleHide() {
@@ -88,15 +113,19 @@ class _FeedPlayerOverlayState extends State<FeedPlayerOverlay> {
     if (!_visible || !widget.enabled || !widget.playing || widget.panelOpen) {
       return;
     }
-    _hideTimer = Timer(const Duration(seconds: 2), () {
+    _hideTimer = Timer(const Duration(seconds: 4), () {
       if (mounted && widget.enabled && widget.playing && !widget.panelOpen) {
         setState(() => _visible = false);
+        _notifyVisibility();
       }
     });
   }
 
   void _show() {
-    if (!_visible) setState(() => _visible = true);
+    if (!_visible) {
+      setState(() => _visible = true);
+      _notifyVisibility();
+    }
     _scheduleHide();
   }
 
@@ -171,6 +200,13 @@ class _FeedPlayerOverlayState extends State<FeedPlayerOverlay> {
             widget.liked ? Icons.favorite : Icons.favorite_border,
             widget.liked ? '取消点赞' : '点赞',
             widget.onLike,
+          ),
+        if (widget.onToggleFollowAnchor != null)
+          _action(
+            'anchor-follow-btn',
+            widget.anchorFollowed ? Icons.person_remove : Icons.person_add,
+            widget.anchorFollowed ? '取消关注作者' : '关注作者',
+            widget.onToggleFollowAnchor,
           ),
         if (widget.onOpenAnchorDetail != null)
           _action(

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:THLRedLook/utils/theme/app_colors.dart';
 import 'package:THLRedLook/utils/screen/app_layout.dart';
 import 'package:THLRedLook/views/common/widgets.dart';
+import 'package:THLRedLook/utils/theme/app_shadows.dart';
 
 /// 播放器底部控制层（进度条、清晰度、倍速、音量、画中画、全屏）
 class PlayerBottomBarView extends StatelessWidget {
@@ -21,7 +22,9 @@ class PlayerBottomBarView extends StatelessWidget {
     required this.seekValue,
     required this.onSpeed,
     required this.onQuality,
-    required this.onFullscreen,
+    this.onFullscreen,
+    this.desktopFullscreen = false,
+    this.onDesktopFullscreen,
     required this.onSeekStart,
     required this.onSeekChange,
     required this.onSeekEnd,
@@ -35,6 +38,9 @@ class PlayerBottomBarView extends StatelessWidget {
     this.onPictureInPicture,
     this.onRoutes,
     this.pictureInPictureRequested = false,
+    this.backgroundAudio = false,
+    this.onToggleBackgroundAudio,
+    this.onDismiss,
   });
 
   final BoxConstraints constraints;
@@ -42,6 +48,12 @@ class PlayerBottomBarView extends StatelessWidget {
   final bool swipeEnabled;
   final bool enabled;
   final bool pictureInPictureRequested;
+  final bool backgroundAudio;
+  final VoidCallback? onToggleBackgroundAudio;
+  final VoidCallback? onFullscreen;
+  final bool desktopFullscreen;
+  final VoidCallback? onDesktopFullscreen;
+  final VoidCallback? onDismiss;
   final double speed;
   final String qualityLabel;
   final double duration;
@@ -54,7 +66,6 @@ class PlayerBottomBarView extends StatelessWidget {
   final bool? showVolumeControl;
   final VoidCallback onSpeed;
   final VoidCallback onQuality;
-  final VoidCallback onFullscreen;
   final ValueChanged<double> onSeekStart;
   final ValueChanged<double> onSeekChange;
   final ValueChanged<double> onSeekEnd;
@@ -77,10 +88,8 @@ class PlayerBottomBarView extends StatelessWidget {
     final foreground = selected
         ? AppColors.white
         : AppColors.whiteWithAlpha(isEnabled ? 0.92 : 0.36);
-    final background = selected
-        ? AppColors.hongguoRed
-        : const Color(0x40000000);
-    final border = selected ? AppColors.hongguoRed : const Color(0x26FFFFFF);
+    final background = selected ? AppColors.hongguoRed : AppColors.black25;
+    final border = selected ? AppColors.hongguoRed : AppColors.white15;
     final targetWidth = visualWidth < 40 ? 48.0 : visualWidth + 8;
 
     return Tooltip(
@@ -157,9 +166,9 @@ class PlayerBottomBarView extends StatelessWidget {
         height: 36,
         padding: const EdgeInsets.symmetric(horizontal: 4),
         decoration: BoxDecoration(
-          color: const Color(0x40000000),
+          color: AppColors.black25,
           borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: const Color(0x26FFFFFF), width: 0.8),
+          border: Border.all(color: AppColors.white15, width: 0.8),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
@@ -378,7 +387,7 @@ class PlayerBottomBarView extends StatelessWidget {
                   height: 16,
                   child: CircularProgressIndicator(
                     strokeWidth: 2,
-                    color: Colors.white,
+                    color: AppColors.white,
                   ),
                 )
               : const Icon(Icons.picture_in_picture_alt_rounded),
@@ -391,39 +400,97 @@ class PlayerBottomBarView extends StatelessWidget {
           onPressed: enabled ? onEpisodes : null,
           child: const Text('选集'),
         ),
-
-      if (!swipeEnabled)
+      if (onToggleBackgroundAudio != null)
+        _toolButton(
+          context: context,
+          key: const ValueKey('player-background-audio'),
+          tooltip: backgroundAudio ? '切回视频画面' : '后台听剧模式',
+          onPressed: enabled ? onToggleBackgroundAudio : null,
+          child: Icon(
+            backgroundAudio
+                ? Icons.headphones_rounded
+                : Icons.headphones_outlined,
+            color: backgroundAudio ? AppColors.hongguoRed : null,
+          ),
+        ),
+      if (onFullscreen != null)
         _toolButton(
           context: context,
           key: const ValueKey('player-fullscreen'),
-          tooltip: fullscreen ? '退出全屏' : '全屏播放',
-          onPressed: onFullscreen,
+          tooltip: isDesktop
+              ? (fullscreen ? '退出窗口全屏' : '窗口全屏')
+              : (fullscreen ? '退出全屏' : '全屏播放'),
+          onPressed: enabled ? onFullscreen : null,
           child: Icon(
             fullscreen
                 ? Icons.fullscreen_exit_rounded
                 : Icons.fullscreen_rounded,
           ),
         ),
+      if (onDesktopFullscreen != null)
+        _toolButton(
+          context: context,
+          key: const ValueKey('player-desktop-fullscreen'),
+          tooltip: desktopFullscreen ? '退出桌面全屏' : '桌面全屏',
+          selected: desktopFullscreen,
+          visualWidth: 88,
+          onPressed: enabled ? onDesktopFullscreen : null,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                desktopFullscreen
+                    ? Icons.close_fullscreen_rounded
+                    : Icons.open_in_full_rounded,
+                size: 15,
+              ),
+              const SizedBox(width: 4),
+              Text(
+                desktopFullscreen ? '退出全屏' : '桌面全屏',
+                style: const TextStyle(fontSize: 12),
+              ),
+            ],
+          ),
+        ),
     ];
+
+    Widget content = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 0, 4, 4),
+          child: _clusteredToolRow(tools, desktop: isDesktop),
+        ),
+        _progressRow(context),
+      ],
+    );
+
+    if (onDismiss != null) {
+      content = GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onVerticalDragEnd: (details) {
+          if ((details.primaryVelocity ?? 0) > 120) {
+            onDismiss!();
+          }
+        },
+        onVerticalDragUpdate: (details) {
+          if (details.delta.dy > 8) {
+            onDismiss!();
+          }
+        },
+        child: content,
+      );
+    }
 
     return Align(
       alignment: Alignment.bottomCenter,
       child: SafeArea(
         top: false,
-        left: false,
-        right: false,
+        left: fullscreen,
+        right: fullscreen,
         bottom: true,
         minimum: EdgeInsets.only(bottom: fullscreen ? 14.0 : 4.0),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(4, 0, 4, 4),
-              child: _clusteredToolRow(tools, desktop: isDesktop),
-            ),
-            _progressRow(context),
-          ],
-        ),
+        child: content,
       ),
     );
   }

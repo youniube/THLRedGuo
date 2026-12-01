@@ -38,6 +38,9 @@ class PlaybackPreferences {
     this.decoderMode = PlaybackDecoderMode.hardware,
     this.volume = 100.0,
     this.fillStyle = PlayerFillStyle.black,
+    this.backgroundAudio = true,
+    this.episodeTransition = true,
+    this.quietEpisodeAdvance = true,
   });
 
   final double speed;
@@ -53,6 +56,9 @@ class PlaybackPreferences {
   final PlaybackDecoderMode decoderMode;
   final double volume;
   final PlayerFillStyle fillStyle;
+  final bool backgroundAudio;
+  final bool episodeTransition;
+  final bool quietEpisodeAdvance;
 
   PlaybackPreferences copyWith({
     double? speed,
@@ -68,6 +74,9 @@ class PlaybackPreferences {
     PlaybackDecoderMode? decoderMode,
     double? volume,
     PlayerFillStyle? fillStyle,
+    bool? backgroundAudio,
+    bool? episodeTransition,
+    bool? quietEpisodeAdvance,
   }) => PlaybackPreferences(
     speed: speed ?? this.speed,
     quality: quality ?? this.quality,
@@ -82,6 +91,9 @@ class PlaybackPreferences {
     decoderMode: decoderMode ?? this.decoderMode,
     volume: volume ?? this.volume,
     fillStyle: fillStyle ?? this.fillStyle,
+    backgroundAudio: backgroundAudio ?? this.backgroundAudio,
+    episodeTransition: episodeTransition ?? this.episodeTransition,
+    quietEpisodeAdvance: quietEpisodeAdvance ?? this.quietEpisodeAdvance,
   );
 
   Map<String, dynamic> toJson() => {
@@ -98,6 +110,9 @@ class PlaybackPreferences {
     'decoderMode': decoderMode.name,
     'volume': volume,
     'fillStyle': fillStyle.name,
+    'backgroundAudio': backgroundAudio,
+    'episodeTransition': episodeTransition,
+    'quietEpisodeAdvance': quietEpisodeAdvance,
   };
 
   factory PlaybackPreferences.fromJson(Map<String, dynamic> value) {
@@ -124,6 +139,9 @@ class PlaybackPreferences {
       (e) => e.name == fillStyleStr,
       orElse: () => PlayerFillStyle.black,
     );
+    final backgroundAudio = value['backgroundAudio'] as bool? ?? true;
+    final episodeTransition = value['episodeTransition'] as bool? ?? true;
+    final quietEpisodeAdvance = value['quietEpisodeAdvance'] as bool? ?? true;
     if (!playbackSpeeds.contains(speed) || quality < 0 || quality > 4320) {
       throw const FormatException('播放偏好无效');
     }
@@ -154,6 +172,9 @@ class PlaybackPreferences {
       decoderMode: decoderMode,
       volume: volume,
       fillStyle: fillStyle,
+      backgroundAudio: backgroundAudio,
+      episodeTransition: episodeTransition,
+      quietEpisodeAdvance: quietEpisodeAdvance,
     );
   }
 }

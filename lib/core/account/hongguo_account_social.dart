@@ -20,6 +20,8 @@ class HongguoAccountSocial extends ChangeNotifier {
   bool get active => service.session.loggedIn;
   HongguoSocialSnapshot? snapshot(Drama drama) =>
       _snapshots[drama.cleanSourceId];
+  bool isSubscribed(Drama drama) =>
+      active && (_snapshots[drama.cleanSourceId]?.onlineSubscribed ?? false);
   bool busy(Drama drama) => _pending.contains(drama.cleanSourceId);
   void _changed() {
     if (_revision != service.session.revision) {
@@ -29,6 +31,27 @@ class HongguoAccountSocial extends ChangeNotifier {
       _generations.clear();
       notifyListeners();
     }
+  }
+
+  void markUnsubscribedIds(Iterable<String> ids) {
+    var changed = false;
+    for (final raw in ids) {
+      final id = raw.replaceFirst('hongguo:', '').trim();
+      if (id.isEmpty) continue;
+      final prev = _snapshots[id];
+      if (prev != null && prev.onlineSubscribed) {
+        _generations[id] = (_generations[id] ?? 0) + 1;
+        _snapshots[id] = HongguoSocialSnapshot(
+          prev.episodes,
+          prev.creators,
+          creatorError: prev.creatorError,
+          onlineSubscribed: false,
+          isOnline: prev.isOnline,
+        );
+        changed = true;
+      }
+    }
+    if (changed) notifyListeners();
   }
 
   void _check(int revision) {
@@ -87,8 +110,27 @@ class HongguoAccountSocial extends ChangeNotifier {
           creator,
           followed,
         );
-        return HongguoSocialSnapshot(snapshot(drama)?.episodes ?? [], rows);
+        final prev = snapshot(drama);
+        return HongguoSocialSnapshot(
+          prev?.episodes ?? [],
+          rows,
+          creatorError: prev?.creatorError,
+          onlineSubscribed: prev?.onlineSubscribed ?? false,
+          isOnline: prev?.isOnline ?? (drama.releaseStatus != 'upcoming'),
+        );
       });
+
+  Future<void> subscribe(Drama drama, bool subscribed) => _write(drama, () async {
+    await service.setDramaSubscribed(drama, subscribed);
+    final prev = snapshot(drama);
+    return HongguoSocialSnapshot(
+      prev?.episodes ?? const [],
+      prev?.creators ?? const [],
+      creatorError: prev?.creatorError,
+      onlineSubscribed: subscribed,
+      isOnline: prev?.isOnline ?? (drama.releaseStatus != 'upcoming'),
+    );
+  });
   @override
   void dispose() {
     service.session.removeListener(_changed);
