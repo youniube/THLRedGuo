@@ -168,7 +168,10 @@ final class HongguoAccountTransport: @unchecked Sendable {
             let logId = response.value(forHTTPHeaderField: "x-tt-logid") ?? ""
             let gateway = response.value(forHTTPHeaderField: "x-tt-agw-login") ?? ""
             let location = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            let endpoint = (location?.scheme ?? "https") + "://" + (location?.host ?? "") + (location?.path ?? "")
+            let scheme = location?.scheme ?? "https"
+            let host = location?.host ?? ""
+            let path = location?.path ?? ""
+            let endpoint = "\(scheme)://\(host)\(path)"
             let errorCode = response.statusCode != 200 ? "HTTP_\(response.statusCode)" : business.isEmpty ? "INVALID_RESPONSE" : business != "0" ? "BUSINESS_\(business)" : ""
             let sessionState = "session=\(account?.hasSession == true) boundDevice=\(account?.device != nil)" + (["0", "1"].contains(gateway) ? " gatewayLogin=\(gateway)" : "")
             SourceDiagnostics.shared.add(SourceDiagnosticEntry(
