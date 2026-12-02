@@ -48,9 +48,10 @@ void main() {
       for (var attempt = 0; await sandbox.exists(); attempt++) {
         try {
           await sandbox.delete(recursive: true);
-        } on PathAccessException catch (error) {
+        } on FileSystemException catch (error) {
+          final code = error.osError?.errorCode;
           if (!Platform.isWindows ||
-              error.osError?.errorCode != 32 ||
+              (code != 32 && code != 145) ||
               attempt >= 4) {
             rethrow;
           }

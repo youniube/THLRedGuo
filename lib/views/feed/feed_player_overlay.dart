@@ -87,14 +87,16 @@ class _FeedPlayerOverlayState extends State<FeedPlayerOverlay> {
   @override
   void didUpdateWidget(covariant FeedPlayerOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.playing != oldWidget.playing ||
+    final stateChanged =
+        widget.playing != oldWidget.playing ||
         widget.enabled != oldWidget.enabled ||
         widget.fullscreen != oldWidget.fullscreen ||
-        widget.panelOpen != oldWidget.panelOpen) {
-      if (!_visible) {
-        _visible = true;
-        _notifyVisibility();
-      }
+        widget.panelOpen != oldWidget.panelOpen;
+    if (stateChanged && !_visible) {
+      _visible = true;
+      _notifyVisibility();
+    }
+    if (stateChanged || (_visible && _hideTimer?.isActive != true)) {
       _scheduleHide();
     }
   }

@@ -120,6 +120,9 @@ class _VideoFeedScreenState extends State<VideoFeedScreen>
   @override
   void didPopNext() {
     _covered = false;
+    if (!_chromeVisible && mounted) {
+      setState(() => _chromeVisible = true);
+    }
     _syncActive();
   }
 
@@ -387,7 +390,12 @@ class _VideoFeedScreenState extends State<VideoFeedScreen>
                             : null,
                         scrollDirection: Axis.vertical,
                         itemCount: feed.items.length,
-                        onPageChanged: feed.select,
+                        onPageChanged: (index) {
+                          if (!_chromeVisible && mounted) {
+                            setState(() => _chromeVisible = true);
+                          }
+                          feed.select(index);
+                        },
                         itemBuilder: (context, index) => _page(index),
                       ),
                     ),

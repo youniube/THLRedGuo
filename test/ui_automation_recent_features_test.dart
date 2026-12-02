@@ -250,6 +250,26 @@ void main() {
       expect(find.text('离线无网络'), findsOneWidget);
       expect(find.byKey(const ValueKey('offline-player-back')), findsOneWidget);
 
+      if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
+        final fullscreenStates = <bool>[];
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          const MethodChannel('window_manager'),
+          (call) async {
+            fullscreenStates.add(call.arguments['isFullScreen'] as bool);
+            return null;
+          },
+        );
+        final fullscreen = find.byKey(const ValueKey('offline-fullscreen-btn'));
+        expect(find.text('桌面全屏'), findsOneWidget);
+        await tester.tap(fullscreen);
+        await tester.pumpAndSettle();
+        expect(find.text('退出全屏'), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(find.text('桌面全屏'), findsOneWidget);
+        expect(fullscreenStates, [true, false]);
+      }
+
       // 验证选集按钮（两集已下载）
       final episodesBtnFinder = find.byKey(
         const ValueKey('offline-episodes-btn'),
